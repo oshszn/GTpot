@@ -1,0 +1,8 @@
+.gtpot-sep10-dev-key
+gtpot-data.json
+challenge-xdr.tmp
+env-key-public.tmp
+.env.local
+supabase/.temp/
+node_modules/
+.chrome-cdp/

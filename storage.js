@@ -1,0 +1,75 @@
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+const dataFile = path.join(__dirname, "gtpot-data.json");
+
+function emptyData() {
+  return { profiles: {}, sessions: {} };
+}
+
+function readData() {
+  try {
+    const data = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+    data.profiles ||= {};
+    data.sessions ||= {};
+    return data;
+  } catch (_) {
+    return emptyData();
+  }
+}
+
+function writeData(data) {
+  fs.mkdirSync(path.dirname(dataFile), { recursive: true });
+  const temporaryFile = `${dataFile}.${process.pid}.tmp`;
+  fs.writeFileSync(temporaryFile, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.renameSync(temporaryFile, dataFile);
+}
+
+function getProfile(address) {
+  return readData().profiles[address] || null;
+}
+
+function getOrCreateProfile(address) {
+  const data = readData();
+  data.profiles[address] ||= { address, createdAt: new Date().toISOString() };
+  writeData(data);
+  return data.profiles[address];
+}
+
+function createSession(address, ttlMs = 86400000) {
+  const token = crypto.randomBytes(32).toString("hex");
+  const data = readData();
+  data.sessions ||= {};
+  data.sessions[sessionHash(token)] = { address, expiresAt: Date.now() + ttlMs };
+  writeData(data);
+  return token;
+}
+
+function sessionHash(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function getSessionAddress(token) {
+  if (!token) return null;
+  const data = readData();
+  const session = data.sessions[sessionHash(token)];
+  if (!session || session.expiresAt <= Date.now()) return null;
+  return session.address;
+}
+
+function deleteSession(token) {
+  if (!token) return;
+  const data = readData();
+  delete data.sessions[sessionHash(token)];
+  writeData(data);
+}
+
+module.exports = {
+  readData,
+  getProfile,
+  getOrCreateProfile,
+  createSession,
+  getSessionAddress,
+  deleteSession
+};

@@ -1,0 +1,19 @@
+{
+  "name": "gtpot-website",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "build": "node build-check.js"
+  },
+  "dependencies": {
+    "@creit.tech/stellar-wallets-kit": "^2.8.0",
+    "@stellar/stellar-sdk": "^17.5.0",
+    "dotenv": "^18.0.10"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "supabase": "^3.7.0"
+  }
+}
