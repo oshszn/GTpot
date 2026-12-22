@@ -4,5 +4,8 @@ challenge-xdr.tmp
 env-key-public.tmp
 .env.local
 supabase/.temp/
+.gtpot-json-backup-*.json
+*.tmp
+*.backup
 node_modules/
 .chrome-cdp/

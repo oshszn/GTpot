@@ -36,7 +36,7 @@ function challengeTransactionBody(xdr) {
   const envelope = StellarSdk.TransactionBuilder.fromXDR(xdr, TESTNET).toEnvelope();
   return envelope.v1.tx.toXDR("base64");
 }
-function sessionAddress(req) {
+async function sessionAddress(req) {
   const cookie = (req.headers.cookie || "").split(";").map(v => v.trim()).find(v => v.startsWith("gtpot_session="));
   if (!cookie) return null;
   const token = cookie.slice("gtpot_session=".length);
@@ -119,23 +119,24 @@ async function api(req, res) {
       return true;
     }
     challenges.delete(body.address);
-    const profile = store.getOrCreateProfile(body.address);
-    const token = store.createSession(body.address);
+    const profile = await store.getOrCreateProfile(body.address);
+    const token = await store.createSession(body.address);
     sendJson(res, 200, { address: body.address, profile }, {
       "Set-Cookie": `gtpot_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`
     });
     return true;
   }
   if (pathname === "/api/me" && req.method === "GET") {
-    const address = sessionAddress(req);
+    const address = await sessionAddress(req);
     if (!address) { sendJson(res, 401, { authenticated:false }); return true; }
-    sendJson(res, 200, { authenticated:true, address, profile:store.getProfile(address) });
+    const profile = await store.getProfile(address);
+    sendJson(res, 200, { authenticated:true, address, profile });
     return true;
   }
   if (pathname === "/api/auth/logout" && req.method === "POST") {
     const cookie = (req.headers.cookie || "").split(";").map(v => v.trim()).find(v => v.startsWith("gtpot_session="));
     if (cookie) {
-      store.deleteSession(cookie.slice("gtpot_session=".length));
+      await store.deleteSession(cookie.slice("gtpot_session=".length));
     }
     sendJson(res, 200, { authenticated:false }, { "Set-Cookie": "gtpot_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" });
     return true;

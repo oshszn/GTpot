@@ -57,6 +57,12 @@ CLI browser login requires the user's authorization. If linking requests a datab
 - CLI authentication: verified.
 - CLI project link: verified for `hujqjgfpbjldsaqvslmz` (GTpot).
 - Local `supabase status`: not usable because Docker Desktop or Podman is not available on PATH in this environment.
+- Migration `20261222000000_initial_gtpot_profiles_sessions.sql` applied to the linked GTpot project.
+- Tables `gtpot_profiles` and `gtpot_sessions` are present.
+- RLS is enabled and client/anon access is denied; server operations use the secret-key Supabase client.
+- Existing JSON storage contained 0 profiles and 0 sessions. It was backed up and migration completed with zero records.
+- Server-backed profile creation, duplicate prevention, session restoration and logout invalidation were verified with controlled SDK test keypairs.
+- Publishable-key access was denied by RLS for profile reads.
 
 ## Next phase
 

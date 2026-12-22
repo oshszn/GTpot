@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const supabaseStore = require("./storage-supabase");
 
 const dataFile = path.join(__dirname, "gtpot-data.json");
 
@@ -26,18 +27,21 @@ function writeData(data) {
   fs.renameSync(temporaryFile, dataFile);
 }
 
-function getProfile(address) {
+async function getProfile(address) {
+  if (supabaseStore.isConfigured) return supabaseStore.getProfile(address);
   return readData().profiles[address] || null;
 }
 
-function getOrCreateProfile(address) {
+async function getOrCreateProfile(address) {
+  if (supabaseStore.isConfigured) return supabaseStore.getOrCreateProfile(address);
   const data = readData();
   data.profiles[address] ||= { address, createdAt: new Date().toISOString() };
   writeData(data);
   return data.profiles[address];
 }
 
-function createSession(address, ttlMs = 86400000) {
+async function createSession(address, ttlMs = 86400000) {
+  if (supabaseStore.isConfigured) return supabaseStore.createSession(address, ttlMs);
   const token = crypto.randomBytes(32).toString("hex");
   const data = readData();
   data.sessions ||= {};
@@ -50,7 +54,8 @@ function sessionHash(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-function getSessionAddress(token) {
+async function getSessionAddress(token) {
+  if (supabaseStore.isConfigured) return supabaseStore.getSessionAddress(token);
   if (!token) return null;
   const data = readData();
   const session = data.sessions[sessionHash(token)];
@@ -58,7 +63,8 @@ function getSessionAddress(token) {
   return session.address;
 }
 
-function deleteSession(token) {
+async function deleteSession(token) {
+  if (supabaseStore.isConfigured) return supabaseStore.deleteSession(token);
   if (!token) return;
   const data = readData();
   delete data.sessions[sessionHash(token)];
