@@ -26,4 +26,4 @@ Before doing project-wide work, read `GTpot_Project_Master_Brief.md` in this ski
 
 ## Current project sequence guardrail
 
-The active phase is the frontend and wallet/account/session backend without Supabase. Supabase is planned for a later dedicated phase; Soroban contract implementation follows that phase. Do not pull Supabase or smart-contract implementation into a task unless the user explicitly changes the sequence.
+The frontend and wallet/account/session backend are implemented. The dedicated Supabase profile/session integration is implemented and verified. Soroban contract preparation is complete, but financial contract implementation and deployment are not approved or started. Do not add another Supabase migration or begin Soroban implementation unless the current task explicitly authorizes it.

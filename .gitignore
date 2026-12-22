@@ -9,3 +9,4 @@ supabase/.temp/
 *.backup
 node_modules/
 .chrome-cdp/
+target/

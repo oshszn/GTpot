@@ -9,13 +9,13 @@
 
 ## Scope
 
-This phase prepares local tooling and configuration only. It does not create tables, apply migrations, migrate JSON data or modify the application backend for Supabase.
+This phase documents the completed Supabase profile/session integration. The database migration, profile/session persistence and RLS checks are implemented. Pot and financial lifecycle state remains outside Supabase.
 
 ## Environment
 
 The Node server loads `.env.local` with `dotenv`. `.env.local` is Git-ignored.
 
-Preparation values:
+Configuration values:
 
 - `GTPOT_AUTH_DOMAIN=grouptrustpot.xyz`
 - `SUPABASE_PROJECT_REF=hujqjgfpbjldsaqvslmz`
@@ -23,7 +23,7 @@ Preparation values:
 
 The existing SEP-10 signing key setup is unchanged. `GTPOT_SEP10_SIGNING_KEY` should be set only through a secure server environment if overriding `.gtpot-sep10-dev-key`; never commit or paste the value into source, documentation or chat.
 
-`SUPABASE_PUBLISHABLE_KEY` is not required by the current temporary backend and has not been added. `SUPABASE_SECRET_KEY` must remain server-only and is not required for this preparation phase.
+`SUPABASE_PUBLISHABLE_KEY` is not required by the current server-backed profile/session implementation and is not used by frontend code. `SUPABASE_SECRET_KEY` remains server-only and is used by `storage-supabase.js`.
 
 ## CLI
 

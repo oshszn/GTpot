@@ -24,18 +24,18 @@ Before product or engineering work, read `GTpot_Product_Technical_Development_Sp
 
 ## Phase guardrails
 
-- **Current phase:** finish frontend and wallet/account/session backend without Supabase.
+- **Current phase:** preserve the verified frontend, wallet/account/session backend and Supabase profile/session integration.
 - Use a lightweight modular temporary backend/database only if required; keep it replaceable.
 - Wallet connection is not ownership verification. For authenticated profiles/sessions, use a server-issued signed challenge and server-side signature verification (SEP-10-compatible or the explicitly approved equivalent).
 - Never request or store wallet secret keys or recovery phrases.
-- **Later phase:** integrate Supabase only after the current phase is complete. Decide which data belongs there; do not make it the source of truth for on-chain pot state.
-- **Following phase:** design/build Soroban Rust contract only after the Supabase phase, unless the user explicitly changes the sequence.
+- **Supabase integration status:** profile/session persistence is implemented and verified; keep on-chain pot state outside Supabase.
+- **Next approved implementation boundary:** do not design/build the Soroban financial contract until unresolved product decisions are resolved and the user explicitly approves implementation.
 - Then integrate and test the complete lifecycle on Stellar Testnet.
 
 ## Engineering rules
 
 1. Inspect the existing repository and current architecture before editing. Preserve working code; no rebuild without explicit authorization.
-2. Do not add Supabase or Soroban work during the current phase.
+2. Do not add unapproved Supabase or Soroban work. Preserve the completed Supabase profile/session integration and do not begin financial contract implementation without explicit approval.
 3. Keep frontend, auth/session, persistence, wallet and contract interfaces separated so future integration is maintainable.
 4. Critical product rules must be enforced by the contract, not only the UI.
 5. Prevent duplicate/replayed joins, contributions, payouts and state transitions.

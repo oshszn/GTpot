@@ -15,4 +15,6 @@ Before starting work on this project, Copilot must perform mandatory GTpot onboa
 
 This applies to every task regardless of size or apparent relevance, including UI, frontend, backend, database/Supabase, smart contracts, testing, refactoring, deployment and configuration. If the package cannot be read, report that limitation rather than pretending onboarding occurred.
 
+Project-specific agent skills are installed under `.github/skills/gtpot-project-master-brief/` and `.github/skills/gtpot-product-technical-specification/`. Load the relevant skill and its companion references before implementation. Do not replace the repository-wide onboarding rules with skill content.
+
 Treat the latest explicit decisions and update register in the master brief as authoritative over preserved historical proposals. Do not silently change product decisions or invent missing requirements. Preserve the existing architecture and working behavior, and use no Supabase or Soroban implementation unless the active task explicitly enters those authorized phases.

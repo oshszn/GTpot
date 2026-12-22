@@ -31,13 +31,26 @@ These onboarding steps apply even for apparently small tasks, including:
 
 Do not skip onboarding because source code or a user request appears sufficient. If required documentation cannot be found or read, report that limitation explicitly and do not pretend onboarding was completed.
 
+## Installed project skills
+
+Copilot may discover project-specific instructions in:
+
+- `.github/skills/gtpot-project-master-brief/SKILL.md`
+- `.github/skills/gtpot-product-technical-specification/SKILL.md`
+
+These skill directories include their required companion reference documents. Read the relevant skill and reference for project-wide or engineering work. Project skills supplement rather than replace this mandatory onboarding section.
+
 ## Source and change-control rules
 
 - Treat the reference package as authoritative, with the latest explicit dated decisions taking precedence over older historical proposals.
 - Never silently change established product decisions or invent missing requirements.
 - Label unresolved or conflicting decisions `OPEN — USER CONFIRMATION REQUIRED`.
 - Inspect existing code before modification. Preserve working functionality and avoid rebuilds or destructive rewrites.
-- The current sequence is frontend/backend work, later Supabase integration, then Soroban contract work. Do not pull later work into the current task unless explicitly authorized.
+- Verified project status:
+  - Frontend and temporary backend are implemented.
+  - Supabase profile/session persistence is implemented and verified.
+  - Soroban preparation is complete, but financial contract implementation and deployment are not approved or started.
+- Do not pull an unapproved Supabase or Soroban task into unrelated work.
 - Do not claim tests, deployment or wallet/contract outcomes unless actually run and observed.
 
 ## GTpot guardrails

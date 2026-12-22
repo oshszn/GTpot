@@ -5,7 +5,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "build": "node build-check.js"
+    "build": "node build-check.js",
+    "contract:test": "cargo test",
+    "contract:build": "stellar contract build"
   },
   "dependencies": {
     "@creit.tech/stellar-wallets-kit": "^2.8.0",
