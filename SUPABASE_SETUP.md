@@ -45,7 +45,7 @@ CLI browser login requires the user's authorization. If linking requests a datab
 
 ## Local structure
 
-`supabase/config.jsonc` is generated for local configuration. `supabase/migrations/` is reserved for future migrations and is intentionally empty.
+`supabase/config.jsonc` is generated for local configuration. The migrations directory contains the profile/session migration and the versioned legal-acceptance migration.
 
 ## Verification
 
@@ -56,14 +56,15 @@ CLI browser login requires the user's authorization. If linking requests a datab
 - CLI installation: verified Supabase CLI 3.7.0 as a project dev dependency.
 - CLI authentication: verified.
 - CLI project link: verified for `hujqjgfpbjldsaqvslmz` (GTpot).
-- Local `supabase status`: not usable because Docker Desktop or Podman is not available on PATH in this environment.
+- Local Supabase database: not running; `supabase migration list` could not connect to `127.0.0.1:54322`.
 - Migration `20261222000000_initial_gtpot_profiles_sessions.sql` applied to the linked GTpot project.
 - Tables `gtpot_profiles` and `gtpot_sessions` are present.
 - RLS is enabled and client/anon access is denied; server operations use the secret-key Supabase client.
 - Existing JSON storage contained 0 profiles and 0 sessions. It was backed up and migration completed with zero records.
 - Server-backed profile creation, duplicate prevention, session restoration and logout invalidation were verified with controlled SDK test keypairs.
 - Publishable-key access was denied by RLS for profile reads.
+- The linked project reports migrations `20261222000000` and `20261222140000` applied. The latter creates versioned Terms, Risk Disclosure and Privacy acceptance records; this audit did not inspect live acceptance rows.
 
 ## Next phase
 
-The actual Supabase integration will decide which profile/session/application data is appropriate for Supabase, define migrations and RLS, and update the backend through modular service boundaries. On-chain pot state remains authoritative in the later contract phase.
+The profile/session Supabase integration is complete. Soroban financial-contract implementation and deployment remain a separate, unapproved phase. On-chain pot state is not stored in Supabase.

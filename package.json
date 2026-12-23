@@ -6,6 +6,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "build": "node build-check.js",
+    "test": "node --test",
     "contract:test": "cargo test",
     "contract:build": "stellar contract build"
   },

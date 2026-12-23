@@ -40,12 +40,17 @@ async function getOrCreateProfile(address) {
   return data.profiles[address];
 }
 
-async function createSession(address, ttlMs = 86400000) {
-  if (supabaseStore.isConfigured) return supabaseStore.createSession(address, ttlMs);
-  const token = crypto.randomBytes(32).toString("hex");
+async function createSession(address, ttlMs = 86400000, token = crypto.randomBytes(32).toString("hex")) {
+  if (supabaseStore.isConfigured) return supabaseStore.createSession(address, ttlMs, token);
   const data = readData();
   data.sessions ||= {};
-  data.sessions[sessionHash(token)] = { address, expiresAt: Date.now() + ttlMs };
+  const hash = sessionHash(token);
+  if (data.sessions[hash] && data.sessions[hash].expiresAt > Date.now()) {
+    const error = new Error("Session token already exists.");
+    error.code = "SESSION_EXISTS";
+    throw error;
+  }
+  data.sessions[hash] = { address, expiresAt: Date.now() + ttlMs };
   writeData(data);
   return token;
 }
@@ -71,11 +76,30 @@ async function deleteSession(token) {
   writeData(data);
 }
 
+async function recordLegalAcceptance(record) {
+  if (supabaseStore.isConfigured) return supabaseStore.recordLegalAcceptance(record);
+  const data = readData();
+  data.legal_acceptances ||= [];
+  const acceptance = {
+    walletAddress: record.walletAddress,
+    potId: record.potId || null,
+    termsVersion: record.termsVersion,
+    riskVersion: record.riskVersion,
+    privacyVersion: record.privacyVersion,
+    context: record.context || "join_pot",
+    acceptedAt: new Date().toISOString()
+  };
+  data.legal_acceptances.push(acceptance);
+  writeData(data);
+  return acceptance;
+}
+
 module.exports = {
   readData,
   getProfile,
   getOrCreateProfile,
   createSession,
   getSessionAddress,
-  deleteSession
+  deleteSession,
+  recordLegalAcceptance
 };

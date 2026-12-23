@@ -1,4 +1,5 @@
 const { createClient } = require("@supabase/supabase-js");
+const crypto = require("node:crypto");
 
 const url = process.env.SUPABASE_URL;
 const secretKey = process.env.SUPABASE_SECRET_KEY;
@@ -40,10 +41,8 @@ async function getOrCreateProfile(address) {
   return { address: data.wallet_address, createdAt: data.created_at };
 }
 
-async function createSession(address, ttlMs = 86400000) {
+async function createSession(address, ttlMs = 86400000, token = crypto.randomBytes(32).toString("hex")) {
   if (!supabase) return null;
-  const crypto = require("crypto");
-  const token = crypto.randomBytes(32).toString("hex");
   const sessionHash = crypto.createHash("sha256").update(token).digest("hex");
   const { error } = await supabase
     .from("gtpot_sessions")
@@ -88,11 +87,30 @@ async function deleteSession(token) {
   if (error) throw error;
 }
 
+async function recordLegalAcceptance(record) {
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from("gtpot_legal_acceptances")
+    .insert({
+      wallet_address: record.walletAddress,
+      pot_id: record.potId || null,
+      terms_version: record.termsVersion,
+      risk_disclosure_version: record.riskVersion,
+      privacy_policy_version: record.privacyVersion,
+      context: record.context || "join_pot"
+    })
+    .select("id,wallet_address,pot_id,terms_version,risk_disclosure_version,privacy_policy_version,accepted_at,context")
+    .single();
+  if (error) throw error;
+  return data;
+}
+
 module.exports = {
   isConfigured: Boolean(supabase),
   getProfile,
   getOrCreateProfile,
   createSession,
   getSessionAddress,
-  deleteSession
+  deleteSession,
+  recordLegalAcceptance
 };
