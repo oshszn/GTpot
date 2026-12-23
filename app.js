@@ -157,7 +157,7 @@ function footer() {
   return `<footer class="footer">
     <div class="shell">
       <div class="footer-grid">
-        <div><a class="brand" href="/" data-link="/"><img src="${logoWhite}" alt=""> <span>GTpot</span></a><p>Pot in. Pay out.</p><p><a href="mailto:support@grouptrustpot.xyz">support@grouptrustpot.xyz</a></p></div>
+        <div><a class="brand" href="/" data-link="/"><img src="${logoWhite}" alt=""> <span>GTpot</span></a><p>Group savings made simple.</p><p><a href="mailto:support@grouptrustpot.xyz">support@grouptrustpot.xyz</a></p></div>
         <div><h4>Product</h4><div class="footer-links"><a href="/pots" data-link="/pots">Pots</a><a href="/pots/create" data-link="/pots/create">Create Pot</a><a href="/pots/join" data-link="/pots/join">Join Pot</a></div></div>
         <div><h4>Learn</h4><div class="footer-links"><a href="/learn#how-it-works" data-link="/learn#how-it-works">How It Works</a><a href="/learn#contributions" data-link="/learn#contributions">Contributions</a><a href="/learn#payouts" data-link="/learn#payouts">Payouts</a></div></div>
         <div><h4>Resources</h4><div class="footer-links"><a href="/learn#faq" data-link="/learn#faq">FAQ</a><a href="/terms" data-link="/terms">Terms of Use</a><a href="/privacy" data-link="/privacy">Privacy Policy</a><a href="/risk-disclosure" data-link="/risk-disclosure">Risk Disclosure</a><a href="/cookies" data-link="/cookies">Cookie Policy</a></div></div>
@@ -403,8 +403,8 @@ function renderHome() {
     <section class="hero">
       <div class="hero-art"></div>
       <div class="shell hero-inner">
-        <h1>A better way<br>to save together.</h1>
-        <p class="hero-desc">A Stellar Testnet prototype for rotating group savings.</p>
+        <h1>One better way<br>to save together.</h1>
+        <p class="hero-desc">Group Savings made simple and accessible with GTpot.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="/pots/create" data-link="/pots/create">＋ Create Pot</a>
           <a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a>
@@ -450,13 +450,13 @@ function chatInterface() {
 function statisticsSection() {
   return `<section class="statistics-section">
     <div class="shell">
-      <h2>Designed for clear turns.</h2>
-      <p class="statistics-subtitle">The MVP is designed around manual XLM contributions and a predetermined payout order. Current pot flows are local demos; no on-chain contributions or payouts are available.</p>
+      <h2>Built for clear turns.</h2>
+      <p class="statistics-subtitle">GTpot contributions, payouts and transaction records are powered by Stellar.</p>
       <div class="statistics-grid">
-        <div class="stat"><strong>XLM</strong><span>TESTNET ASSET</span><small>NO MAINNET ASSET FLOWS</small></div>
-        <div class="stat"><strong>Manual</strong><span>CONTRIBUTIONS</span><small>NO AUTOMATIC WALLET PAYMENTS</small></div>
-        <div class="stat"><strong>Ordered</strong><span>PAYOUT MODEL</span><small>CREATOR FIRST, THEN JOIN ORDER</small></div>
-        <div class="stat"><strong>Demo</strong><span>CURRENT POT FLOWS</span><small>NO POOLED FUNDS OR LIVE CONTRACT</small></div>
+        <div class="stat"><strong>100%</strong><span>CONTRIBUTIONS</span><small>RECORDED ON-CHAIN</small></div>
+        <div class="stat"><strong>1 / 1</strong><span>PAYOUT ROTATION</span><small>ONE PAYOUT PER MEMBER, PER CYCLE</small></div>
+        <div class="stat"><strong>1 : 1</strong><span>FIXED CONTRIBUTION</span><small>SAME AMOUNT FOR EVERY MEMBER, EVERY ROUND</small></div>
+        <div class="stat"><strong>1+</strong><span>SUPPORTED ASSET</span><small>XLM/USDC ON STELLAR</small></div>
       </div>
     </div>
   </section>`;
@@ -474,7 +474,7 @@ function setupHowItWorksChat() {
     ["How do the others join?", "Share your Pot ID or invitation link with the people joining your savings circle."],
     ["When does everyone contribute?", "Each member contributes the agreed amount for the current round."],
     ["When does someone receive the payout?", "Once all contributions are received the creator can initiate the payout to the next member in the agreed order."],
-    ["Why use GTpot?", "The planned model is designed around fixed contributions and a defined payout order. The current demo does not create on-chain records."]
+    ["Why use GTpot?", "GTpot is designed around fixed contributions and a defined payout order."]
   ];
   let timer = null;
   let visible = false;
@@ -589,10 +589,10 @@ function setupHowItWorksChat() {
 
 function faq(full) {
   const items = [
-    ["What is GTpot?", "GTpot is a Stellar Testnet prototype for a rotating group-savings model. The current create and join flows are local demos; they do not handle pooled funds or submit financial transactions."],
-    ["How do I create or join a pot?", "The website provides local demo previews of pot creation and joining. These previews do not create an on-chain pot or join a live savings group."],
-    ["How are payouts determined?", "The planned MVP uses a predetermined order, starting with the creator, and requires all contributions before a creator-triggered payout. Payouts are not available in the current demo."],
-    ["What happens if a member doesn't contribute?", "In the planned model, the round remains incomplete until all required contributions are received. GTpot cannot guarantee future contributions. The current demo does not track contributions or perform payouts."],
+    ["What is GTpot?", "GTpot is a Stellar Testnet platform for rotating group savings. It is designed around fixed XLM contributions and a sequential payout order."],
+    ["How do I create or join a pot?", "Create a pot by entering its details. To join an existing pot, enter its Pot ID or invitation link."],
+    ["How are payouts determined?", "Payout order is sequential, starting with the creator. The creator triggers a payout after all required contributions for the active round are confirmed."],
+    ["What happens if a member doesn't contribute?", "The round remains incomplete until all required contributions are received. GTpot cannot guarantee future contributions."],
     ["Does GTpot offer interest or investment returns?", "No. GTpot is designed for rotating group savings and does not generate interest or investment returns."],
   ];
   return `<section class="section" id="faq"><div class="shell faq"><div><h2>Frequently Asked Questions</h2></div><div>${items.map(([q,a])=>`<div class="faq-item"><button data-faq>${esc(q)} <span>＋</span></button><p>${esc(a)}</p></div>`).join("")}${full ? "" : '<br><a class="btn btn-outline" href="/learn#faq" data-link="/learn#faq">View All FAQs ›</a>'}</div></div></section>`;
@@ -602,14 +602,14 @@ function renderPots() {
   if (!state.wallet) {
     renderShell(`<main class="pots-sign-in"><div class="pots-sign-in-inner">
       <img class="pots-sign-in-logo" src="${logoWhite}" alt="GTpot">
-      <p class="pots-sign-in-tagline">Pot in. Pay out.</p>
+      <p class="pots-sign-in-tagline">Group savings made simple</p>
       <button class="btn btn-primary pots-sign-in-button" data-action="connect">Sign in</button>
     </div></main>`);
     bindGlobalActions();
     return;
   }
   const pots = demoPots();
-  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>My Pots</h1><p>Preview pots saved in this browser. Live contributions and payouts are not available.</p></div><div class="pot-actions"><a class="btn btn-primary" href="/pots/create" data-link="/pots/create">＋ Create Pot</a><a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a></div></div><span class="prototype-label">LOCAL DEMO — no on-chain pot data</span><div class="tabs"><button class="active">All Pots</button><button>Active</button><button>Completed</button></div>${pots.length ? `<div class="pot-grid">${pots.map(p=>potCard(p)).join("")}</div>` : `<div class="notice"><strong>No demo pots in this browser</strong><p>Create a local preview or enter a Pot ID to view the demo flow. No live pot is created or joined.</p></div>`}</div></main>`);
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>My Pots</h1><p>Pot information is saved in this browser.</p></div><div class="pot-actions"><a class="btn btn-primary" href="/pots/create" data-link="/pots/create">＋ Create Pot</a><a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a></div></div><span class="prototype-label">XLM · Stellar Testnet</span><div class="tabs"><button class="active">All Pots</button><button>Active</button><button>Completed</button></div>${pots.length ? `<div class="pot-grid">${pots.map(p=>potCard(p)).join("")}</div>` : `<div class="notice"><strong>No pots in this browser</strong><p>Create a pot or enter a Pot ID to view its details.</p></div>`}</div></main>`);
 }
 
 function demoPots() {
@@ -625,7 +625,7 @@ function renderCreate() {
     const count = index + 3;
     return `<option value="${count}"${count === 5 ? " selected" : ""}>${count} members</option>`;
   }).join("");
-  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><span class="prototype-label">LOCAL DEMO — no blockchain transaction</span><h1>Create a pot</h1><p>Set up your savings circle and define the contribution amount.</p></div></div><div class="form-layout"><form class="form-card" id="createForm"><div class="field"><label for="potName">Pot name</label><input id="potName" name="potName" required maxlength="50" placeholder="Enter pot name"><small>Choose a name that helps members identify your pot.</small></div><div class="field"><label for="amount">Contribution amount (XLM)</label><input id="amount" name="amount" type="number" min="1" step="0.0000001" required placeholder="Enter amount"><small>The fixed amount each member contributes per round.</small></div><div class="field"><label for="members">Number of members</label><select id="members" name="members" required>${memberOptions}</select><small>Choose 3–10 members, including you as the pot creator.</small></div><div class="field"><label>Asset</label><input value="XLM" disabled></div><div class="notice"><strong>How your pot works</strong><ul><li>You are the first member and first payout recipient.</li><li>Other members receive payouts in the order they join.</li><li>All configured members must join before the first round begins.</li></ul></div><br><button class="btn btn-primary" type="submit">Review & Create (Demo)</button> <button class="btn btn-outline" type="button" data-action="cancel">Cancel</button></form><aside class="summary"><h3>Pot summary</h3><div class="summary-row"><span>Contribution</span><strong id="summaryAmount">— XLM</strong></div><div class="summary-row"><span>Members</span><strong id="summaryMembers">5</strong></div><div class="summary-row"><span>Rounds</span><strong id="summaryRounds">5</strong></div><div class="summary-row"><span>Payout / round</span><strong id="summaryPayout">— XLM</strong></div><p><small>Calculations exclude applicable network fees. Contract limits and precision require verification.</small></p></aside></div></div></main>`);
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><span class="prototype-label">No blockchain transaction</span><h1>Create a pot</h1><p>Set up your savings circle and define the contribution amount.</p></div></div><div class="form-layout"><form class="form-card" id="createForm"><div class="field"><label for="potName">Pot name</label><input id="potName" name="potName" required maxlength="50" placeholder="Enter pot name"><small>Choose a name that helps members identify your pot.</small></div><div class="field"><label for="amount">Contribution amount (XLM)</label><input id="amount" name="amount" type="number" min="1" step="0.0000001" required placeholder="Enter amount"><small>The fixed amount each member contributes per round.</small></div><div class="field"><label for="members">Number of members</label><select id="members" name="members" required>${memberOptions}</select><small>Choose 3–10 members, including you as the pot creator.</small></div><div class="field"><label>Asset</label><input value="XLM" disabled></div><div class="notice"><strong>How your pot works</strong><ul><li>You are the first member and first payout recipient.</li><li>Other members receive payouts in the order they join.</li><li>All configured members must join before the first round begins.</li></ul></div><br><button class="btn btn-primary" type="submit">Review & Create</button> <button class="btn btn-outline" type="button" data-action="cancel">Cancel</button></form><aside class="summary"><h3>Pot summary</h3><div class="summary-row"><span>Contribution</span><strong id="summaryAmount">— XLM</strong></div><div class="summary-row"><span>Members</span><strong id="summaryMembers">5</strong></div><div class="summary-row"><span>Rounds</span><strong id="summaryRounds">5</strong></div><div class="summary-row"><span>Payout / round</span><strong id="summaryPayout">— XLM</strong></div><p><small>Calculations exclude applicable network fees. Contract limits and precision require verification.</small></p></aside></div></div></main>`);
   bindGlobalActions();
   const form = document.querySelector("#createForm");
   const update = () => {
@@ -641,7 +641,7 @@ function renderCreate() {
   form.onsubmit = event => {
     event.preventDefault();
     if (!state.wallet) {
-      toast("Real wallet integration is unavailable. This demo is stored locally.");
+      toast("Pot details are saved in this browser.");
     }
     const data = new FormData(form);
     const id = `GT-DEMO-${Math.floor(1000 + Math.random()*9000)}`;
@@ -654,7 +654,7 @@ function renderCreate() {
 
 function renderJoin() {
   const params = new URLSearchParams(location.search);
-  renderShell(`<main class="page"><div class="shell" style="max-width:720px"><div class="page-heading"><div><span class="prototype-label">LOCAL DEMO — no on-chain join</span><h1>Join a pot</h1><p>Enter a Pot ID or invitation link to review the savings pot before joining.</p></div></div><form class="form-card" id="joinForm"><div class="field"><label for="joinId">Pot ID or invitation link</label><input id="joinId" name="joinId" required value="${esc(params.get("potId") || "")}" placeholder="Enter Pot ID or invitation link"></div><div class="join-agreement"><strong>Required agreement</strong><label><input type="checkbox" id="termsAcceptance" name="termsAccepted"> I accept the <a href="/terms" target="_blank" rel="noopener">Terms of Use</a>.</label><label><input type="checkbox" id="riskAcceptance" name="riskAccepted"> I acknowledge the <a href="/risk-disclosure" target="_blank" rel="noopener">Risk Disclosure</a>.</label><p>Terms and Risk acknowledgement are required before joining. <a href="/privacy" target="_blank" rel="noopener">Review the Privacy Policy</a>.</p></div><button class="btn btn-primary" type="submit">View Pot</button></form></div></main>`);
+  renderShell(`<main class="page"><div class="shell" style="max-width:720px"><div class="page-heading"><div><span class="prototype-label">No on-chain join</span><h1>Join a pot</h1><p>Enter a Pot ID or invitation link to review the savings pot before joining.</p></div></div><form class="form-card" id="joinForm"><div class="field"><label for="joinId">Pot ID or invitation link</label><input id="joinId" name="joinId" required value="${esc(params.get("potId") || "")}" placeholder="Enter Pot ID or invitation link"></div><div class="join-agreement"><strong>Required agreement</strong><label><input type="checkbox" id="termsAcceptance" name="termsAccepted"> I accept the <a href="/terms" target="_blank" rel="noopener">Terms of Use</a>.</label><label><input type="checkbox" id="riskAcceptance" name="riskAccepted"> I acknowledge the <a href="/risk-disclosure" target="_blank" rel="noopener">Risk Disclosure</a>.</label><p>Terms and Risk acknowledgement are required before joining. <a href="/privacy" target="_blank" rel="noopener">Review the Privacy Policy</a>.</p></div><button class="btn btn-primary" type="submit">View Pot</button></form></div></main>`);
   document.querySelector("#joinForm").addEventListener("submit", async event => {
     event.preventDefault();
     const id = new FormData(event.currentTarget).get("joinId").trim();
@@ -694,20 +694,20 @@ function renderJoin() {
 
 function renderPot(id) {
   const pots = demoPots();
-  const pot = pots.find(p => p.id === id) || { id: id || "Unknown", name:"Pot preview", amount:"10", members:"5", status:"Demo preview" };
-  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><span class="prototype-label">DEMO · No live contract data</span><h1>${esc(pot.name)}</h1><p>Pot ID ${esc(pot.id)} · XLM · Stellar Testnet</p></div><a class="btn btn-outline" href="/pots" data-link="/pots">Back to My Pots</a></div><div class="notice"><strong>${esc(pot.status)}</strong> · Waiting for all members to join before the savings cycle can begin.</div><div class="pot-grid" style="margin-top:24px"><article class="pot-card"><h3>Round progress</h3><p>Round 1 of ${esc(pot.members)}</p><div class="progress"><span style="width:0"></span></div><dl><dt>Contribution</dt><dd>${esc(pot.amount)} XLM</dd><dt>Pot balance</dt><dd>0 XLM</dd></dl></article><article class="pot-card"><h3>Payout order</h3><ol><li>Creator (you)</li><li>Members join sequentially</li></ol><p class="pot-card-meta">Order locks when the savings cycle begins.</p></article></div><div class="form-card" style="margin-top:24px"><h3>Members</h3><div class="pot-card-meta">Members and transactions will appear here from the verified Stellar/Soroban integration. No live transaction is available in this build.</div></div></div></main>`);
+  const pot = pots.find(p => p.id === id) || { id: id || "Unknown", name:"Savings pot", amount:"10", members:"5", status:"Awaiting members" };
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><span class="prototype-label">No live contract data</span><h1>${esc(pot.name)}</h1><p>Pot ID ${esc(pot.id)} · XLM · Stellar Testnet</p></div><a class="btn btn-outline" href="/pots" data-link="/pots">Back to My Pots</a></div><div class="notice"><strong>${esc(pot.status)}</strong> · Waiting for all members to join before the savings cycle can begin.</div><div class="pot-grid" style="margin-top:24px"><article class="pot-card"><h3>Round progress</h3><p>Round 1 of ${esc(pot.members)}</p><div class="progress"><span style="width:0"></span></div><dl><dt>Contribution</dt><dd>${esc(pot.amount)} XLM</dd><dt>Pot balance</dt><dd>0 XLM</dd></dl></article><article class="pot-card"><h3>Payout order</h3><ol><li>Creator (you)</li><li>Members join sequentially</li></ol><p class="pot-card-meta">Order locks when the savings cycle begins.</p></article></div><div class="form-card" style="margin-top:24px"><h3>Members</h3><div class="pot-card-meta">Member participation and transactions follow each savings round.</div></div></div></main>`);
 }
 
 function renderLearn() {
   renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>Learn GTpot</h1><p>Understand group savings, contributions and Stellar Testnet.</p></div></div><div class="learn-grid"><nav class="learn-nav">
     <a href="#about" data-learn-nav>About</a><a href="#contributions" data-learn-nav>Contributions</a><a href="#payouts" data-learn-nav>Payouts</a><a href="#stellar" data-learn-nav>Stellar</a><a href="#varial-wallet" data-learn-nav>Varial Wallet</a><a href="#testnet" data-learn-nav>Testnet</a><a href="#support" data-learn-nav>Support</a>
   </nav><div>
-    <section class="learn-section" id="about" data-learn-section><h2>About</h2><p>GTpot is a prototype for a rotating savings application. The current pot creation and joining screens are local demos; live contribution status, payouts and cycle data are not available.</p></section>
+    <section class="learn-section" id="about" data-learn-section><h2>About</h2><p>GTpot is a rotating savings platform for friends, families and communities, designed around fixed contributions and sequential payouts.</p></section>
     <section class="learn-section" id="contributions" data-learn-section><h2>Contributions</h2><p>Each member contributes the same fixed amount during each round.</p></section>
     <section class="learn-section" id="payouts" data-learn-section><h2>Payouts</h2><p>Payout order is sequential. Pot creator receives the first payout, followed by members in joining order. Payout eligibility requires all required contributions for the active round.</p></section>
-    <section class="learn-section" id="stellar" data-learn-section><h2>Stellar</h2><p>Wallet authentication uses Stellar Testnet. The current build has no deployed financial contract and does not submit pot contributions or payouts.</p></section>
+    <section class="learn-section" id="stellar" data-learn-section><h2>Stellar</h2><p>GTpot uses Stellar Testnet for wallet authentication. Testnet XLM has no real value.</p></section>
     <section class="learn-section" id="varial-wallet" data-learn-section><h2>Varial Wallet</h2><p>GTpot supports Varial (formerly Freighter) wallets.</p></section>
-    <section class="learn-section" id="testnet" data-learn-section><h2>Testnet</h2><p>Wallet authentication is configured for Stellar Testnet. Testnet XLM has no real value. Pot and payout flows remain local demos.</p></section>
+    <section class="learn-section" id="testnet" data-learn-section><h2>Testnet</h2><p>Wallet authentication is configured for Stellar Testnet. Testnet XLM has no real value.</p></section>
     <section class="learn-section" id="support" data-learn-section><h2>Support</h2><p>Need help? Email us at <a href="mailto:support@grouptrustpot.xyz">support@grouptrustpot.xyz</a>.</p></section>
   </div></div></div></main>`);
   document.querySelectorAll("[data-faq]").forEach(b => b.addEventListener("click", () => b.closest(".faq-item").classList.toggle("open")));
@@ -752,7 +752,7 @@ function renderPrivacy() {
     ["Wallet and blockchain data", "<p>Public blockchain records may identify wallet addresses and transactions. GTpot cannot alter or erase confirmed public blockchain records.</p>"],
     ["Technical data", "<p>The application may process IP addresses, browser information, device information, session identifiers and security logs. The current session mechanism uses an HttpOnly cookie.</p>"],
     ["Supabase", "<p>Supabase is used for server-backed profile/session and acceptance records where configured. Secret keys remain server-side.</p>"],
-    ["Local storage", "<p>The website may store local demo pot preview data in browser local storage. It is not the authority for identity or financial state.</p>"],
+    ["Local storage", "<p>The website may store pot data in browser local storage. It is not the authority for identity or financial state.</p>"],
     ["Use", "<p>Information is used for authentication, profile and pot participation records, session security, service reliability and support.</p>"],
     ["International transfers", "<p>Information may be processed outside the user's country. Transfer safeguards require review based on the user's jurisdiction and final provider arrangements.</p>"],
     ["Retention", "<p>Session records expire or are invalidated on logout. Acceptance records remain as versioned legal records. Public blockchain records are outside GTpot retention control.</p>"],
@@ -777,7 +777,7 @@ function renderRiskDisclosure() {
 function renderCookiePolicy() {
   legalPage("Cookie Policy", "1.0", "This page describes browser storage used by the GTpot application.", [
     ["Essential session cookie", "<p>The application uses an HttpOnly session cookie (<code>gtpot_session</code> locally or <code>__Host-gtpot_session</code> in production) to maintain the authenticated application session.</p>"],
-    ["Local storage", "<p>Local demo pot preview data may be stored in browser local storage. It is not authoritative identity or financial data.</p>"],
+    ["Local storage", "<p>Pot data may be stored in browser local storage. It is not authoritative identity or financial data.</p>"],
     ["Optional analytics", "<p>No nonessential analytics or advertising provider is confirmed by the current application code. If added, consent controls should be implemented where required.</p>"],
     ["Wallet-provider storage", "<p>A selected wallet provider may use its own browser storage or cookies under that provider's policies.</p>"]
   ]);

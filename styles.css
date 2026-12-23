@@ -254,6 +254,7 @@ h1, h2, h3, h4 { font-family: "GTpot Display", sans-serif; }
 .cta-inner h2 { margin: 0 0 10px; font-size: 58px; letter-spacing:-3px; }
 .cta-inner p { margin: 0; color:#dde3ff; }
 .cta-actions { display:flex; gap:16px; }
+.final-cta .btn-outline { border-color:#fff; color:#fff; }
 
 .footer { background:#050505; padding:70px 0 30px; }
 .footer-grid { display:grid; grid-template-columns:1.5fr repeat(3,1fr); gap:45px; }
@@ -368,14 +369,15 @@ h1, h2, h3, h4 { font-family: "GTpot Display", sans-serif; }
   .stat span { font-size:10px; }
   .stat small { font-size:9px; }
   .topbar.menu-open .nav { min-height:68px; }
-  .hero { min-height:560px; }
-  .hero-inner { padding:68px 0 58px; }
+  .hero { min-height:470px; }
+  .hero-inner { padding:68px 0 20px; }
   .hero h1 { max-width: 100%; font-size:44px; line-height:.98; letter-spacing:-2.2px; }
   .hero-desc { font-size:16px; }
   .hero-actions { flex-direction:column; }
   .hero-actions .btn { width:100%; }
   .join-command { grid-template-columns:28px 1fr 38px; }
   .section { padding:70px 0; }
+  #how-it-works { padding-top:48px; }
   .how-layout { gap:28px; }
   .gtpot-chat { height:430px; border-radius:14px; }
   .chat-messages { padding:14px 12px 30px; }

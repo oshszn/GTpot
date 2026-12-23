@@ -10,3 +10,7 @@ supabase/.temp/
 node_modules/
 .chrome-cdp/
 target/
+contracts/**/test_snapshots/
+private/
+.github/skills/
+reference-docs/
