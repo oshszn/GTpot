@@ -6,7 +6,7 @@ const supabaseStore = require("./storage-supabase");
 const dataFile = path.join(__dirname, "gtpot-data.json");
 
 function emptyData() {
-  return { profiles: {}, sessions: {} };
+  return { profiles: {}, sessions: {}, pots: {}, transactions: {}, notifications: {}, indexedEvents: {}, indexerCheckpoints: {}, notificationOutbox: {} };
 }
 
 function readData() {
@@ -14,6 +14,12 @@ function readData() {
     const data = JSON.parse(fs.readFileSync(dataFile, "utf8"));
     data.profiles ||= {};
     data.sessions ||= {};
+    data.pots ||= {};
+    data.transactions ||= {};
+    data.notifications ||= {};
+    data.indexedEvents ||= {};
+    data.indexerCheckpoints ||= {};
+    data.notificationOutbox ||= {};
     return data;
   } catch (_) {
     return emptyData();
@@ -94,6 +100,191 @@ async function recordLegalAcceptance(record) {
   return acceptance;
 }
 
+async function listPots(address) {
+  if (supabaseStore.isConfigured) return supabaseStore.listPots(address);
+  const data = readData();
+  return Object.values(data.pots).filter(pot => pot.ownerAddress === address ||
+    (pot.members || []).includes(address));
+}
+
+async function getPot(potId) {
+  if (supabaseStore.isConfigured) return supabaseStore.getPot(potId);
+  return readData().pots[potId] || null;
+}
+
+async function upsertPot(pot) {
+  if (supabaseStore.isConfigured) return supabaseStore.upsertPot(pot);
+  const data = readData();
+  data.pots[pot.potId] = { ...readData().pots[pot.potId], ...pot, updatedAt: new Date().toISOString() };
+  writeData(data);
+  return data.pots[pot.potId];
+}
+
+async function recordTransaction(transaction) {
+  if (supabaseStore.isConfigured) return supabaseStore.recordTransaction(transaction);
+  const data = readData();
+  data.transactions[transaction.id] = {
+    ...transaction,
+    updatedAt: new Date().toISOString()
+  };
+  writeData(data);
+  return data.transactions[transaction.id];
+}
+
+async function claimTransactionSubmission(id, walletAddress, hash) {
+  if (supabaseStore.isConfigured) {
+    return supabaseStore.claimTransactionSubmission(id, walletAddress, hash);
+  }
+  const data = readData();
+  const transaction = data.transactions[id];
+  if (!transaction || transaction.walletAddress !== walletAddress ||
+      transaction.status !== "Prepared" || transaction.hash) {
+    return null;
+  }
+  const claimed = {
+    ...transaction,
+    status:"Submitting",
+    hash,
+    updatedAt:new Date().toISOString()
+  };
+  data.transactions[id] = claimed;
+  writeData(data);
+  return claimed;
+}
+
+async function getTransaction(id) {
+  if (supabaseStore.isConfigured) return supabaseStore.getTransaction(id);
+  return readData().transactions[id] || null;
+}
+
+async function listTransactions(walletAddress, potId = null, limit = 50) {
+  if (supabaseStore.isConfigured) return supabaseStore.listTransactions(walletAddress, potId, limit);
+  return Object.values(readData().transactions)
+    .filter(transaction => transaction.walletAddress === walletAddress &&
+      (!potId || transaction.potId === potId))
+    .sort((left, right) => String(right.updatedAt || right.createdAt || "")
+      .localeCompare(String(left.updatedAt || left.createdAt || "")))
+    .slice(0, limit);
+}
+
+async function listPotTransactions(potId, limit = 1000) {
+  if (supabaseStore.isConfigured) return supabaseStore.listPotTransactions(potId, limit);
+  return Object.values(readData().transactions || {})
+    .filter(transaction => transaction.potId === potId)
+    .sort((left, right) => String(left.createdAt || "").localeCompare(String(right.createdAt || "")))
+    .slice(0, limit);
+}
+
+async function recordNotification(notification) {
+  if (supabaseStore.isConfigured) return supabaseStore.recordNotification(notification);
+  const data = readData();
+  const id = notification.id || crypto.randomUUID();
+  data.notifications[id] ||= {
+    ...notification,
+    id,
+    read:false,
+    createdAt:new Date().toISOString()
+  };
+  writeData(data);
+  return data.notifications[id];
+}
+
+async function getIndexerCheckpoint(networkId, contractId) {
+  if (supabaseStore.isConfigured) return supabaseStore.getIndexerCheckpoint(networkId, contractId);
+  return readData().indexerCheckpoints[`${networkId}:${contractId}`] || null;
+}
+
+async function saveIndexerCheckpoint(checkpoint) {
+  if (supabaseStore.isConfigured) return supabaseStore.saveIndexerCheckpoint(checkpoint);
+  const data = readData();
+  data.indexerCheckpoints[`${checkpoint.networkId}:${checkpoint.contractId}`] = checkpoint;
+  writeData(data);
+  return checkpoint;
+}
+
+async function recordIndexedEvent(event) {
+  if (supabaseStore.isConfigured) return supabaseStore.recordIndexedEvent(event);
+  return (await recordIndexedEvents([event])) > 0;
+}
+
+async function recordIndexedEvents(events) {
+  if (supabaseStore.isConfigured) return supabaseStore.recordIndexedEvents(events);
+  const data = readData();
+  let inserted = 0;
+  for (const event of events) {
+    if (data.indexedEvents[event.eventId]) continue;
+    data.indexedEvents[event.eventId] = event;
+    inserted++;
+  }
+  if (inserted) writeData(data);
+  return inserted;
+}
+
+async function listIndexedEventsByHashes(hashes) {
+  if (supabaseStore.isConfigured) return supabaseStore.listIndexedEventsByHashes(hashes);
+  const wanted = new Set((hashes || []).filter(hash =>
+    typeof hash === "string" && hash.length > 0));
+  return Object.values(readData().indexedEvents || {})
+    .filter(event => wanted.has(event.txHash))
+    .map(event => ({
+      eventId:event.eventId,
+      ledger:event.ledger,
+      txHash:event.txHash
+    }));
+}
+
+async function listIndexerWalletAddresses() {
+  if (supabaseStore.isConfigured) return supabaseStore.listIndexerWalletAddresses();
+  return [...new Set(Object.values(readData().transactions || {})
+    .map(transaction => transaction.walletAddress)
+    .filter(address => typeof address === "string" && address.length > 0))].sort();
+}
+
+async function enqueueNotification(notification) {
+  if (supabaseStore.isConfigured) return supabaseStore.enqueueNotification(notification);
+  const data = readData();
+  if (!data.notificationOutbox[notification.id]) {
+    data.notificationOutbox[notification.id] = { ...notification, status:"pending", attempts:0 };
+  }
+  writeData(data);
+  return data.notificationOutbox[notification.id];
+}
+
+async function listPendingNotifications(limit = 20) {
+  if (supabaseStore.isConfigured) return supabaseStore.listPendingNotifications(limit);
+  const data = readData();
+  return Object.values(data.notificationOutbox).filter(item => item.status === "pending").slice(0, limit);
+}
+
+async function updateNotificationOutbox(id, update) {
+  if (supabaseStore.isConfigured) return supabaseStore.updateNotificationOutbox(id, update);
+  const data = readData();
+  if (!data.notificationOutbox[id]) return null;
+  data.notificationOutbox[id] = { ...data.notificationOutbox[id], ...update };
+  writeData(data);
+  return data.notificationOutbox[id];
+}
+
+async function listNotifications(address, limit = 50) {
+  if (supabaseStore.isConfigured) return supabaseStore.listNotifications(address, limit);
+  const data = readData();
+  const notifications = Object.entries(data.notifications)
+    .map(([id, item]) => ({ id, ...item }))
+    .filter(item => item.walletAddress === address)
+    .sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .slice(0, limit);
+  return notifications;
+}
+
+async function markNotificationRead(address, id) {
+  if (supabaseStore.isConfigured) return supabaseStore.markNotificationRead(address, id);
+  const data = readData();
+  if (!data.notifications[id] || data.notifications[id].walletAddress !== address) return null;
+  data.notifications[id].read = true;
+  writeData(data);
+  return data.notifications[id];
+}
+
 module.exports = {
   readData,
   getProfile,
@@ -101,5 +292,26 @@ module.exports = {
   createSession,
   getSessionAddress,
   deleteSession,
-  recordLegalAcceptance
+  recordLegalAcceptance,
+  listPots,
+  getPot,
+  upsertPot,
+  recordTransaction,
+  claimTransactionSubmission,
+  getTransaction,
+  listTransactions,
+  listPotTransactions,
+  recordNotification,
+  getIndexerCheckpoint,
+  saveIndexerCheckpoint,
+  recordIndexedEvent,
+  listIndexedEventsByHashes,
+  enqueueNotification,
+  listPendingNotifications,
+  updateNotificationOutbox
+  ,
+  listNotifications,
+  markNotificationRead,
+  recordIndexedEvents,
+  listIndexerWalletAddresses
 };

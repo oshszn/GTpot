@@ -19,7 +19,7 @@ Where the relevant feature is used, GTpot may process:
 - Profile identifier.
 - Pot name and participation information.
 - Contribution and payout status shown in the application.
-- Terms, Risk Disclosure and Privacy Policy version acceptance records.
+- Terms/Policy acceptance records and version records showing the applicable Risk Disclosure and Privacy Policy presented.
 - IP address, browser/device information and security logs.
 
 GTpot does not request wallet recovery phrases or private keys.

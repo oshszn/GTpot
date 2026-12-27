@@ -7,11 +7,21 @@ const state = {
   profileOpen: false,
 };
 
+const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
 const logoBlack = "/uploads/public/gtpot-logo-black.svg";
 const logoWhite = "/uploads/public/gtpot-logo-white.svg";
+const SETUP_COMMAND = "Read grouptrustpot.xyz/pot.md and set me up with GTpot";
+let commandTypingTimer = null;
 
 function esc(value = "") {
   return String(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" }[c]));
+}
+
+function closeInfoPopovers() {
+  document.querySelectorAll(".info-description:not([hidden])").forEach(panel => {
+    panel.hidden = true;
+    document.querySelector(`[aria-controls="${panel.id}"]`)?.setAttribute("aria-expanded", "false");
+  });
 }
 
 function route() {
@@ -22,6 +32,8 @@ function route() {
   else if (path === "/pots/create") renderCreate();
   else if (path === "/pots/join") renderJoin();
   else if (path.startsWith("/pots/") && path !== "/pots/create" && path !== "/pots/join") renderPot(path.split("/").pop());
+  else if (path === "/transactions") renderTransactionHistory();
+  else if (path === "/notifications") renderNotifications();
   else if (path === "/learn") renderLearn();
   else if (path === "/terms") renderTerms();
   else if (path === "/privacy") renderPrivacy();
@@ -70,6 +82,8 @@ document.addEventListener("click", event => {
     document.querySelector('[data-action="mobile"]')?.setAttribute("aria-label", "Open navigation");
   }
 
+  if (!target.closest(".info-wrap")) closeInfoPopovers();
+
   const link = event.target.closest("[data-link]");
   if (link) {
     event.preventDefault();
@@ -78,6 +92,7 @@ document.addEventListener("click", event => {
 });
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape") return;
+  closeInfoPopovers();
   const modal = document.querySelector("#walletModal");
   if (modal && !modal.hidden) {
     closeWalletModal();
@@ -96,6 +111,147 @@ document.addEventListener("keydown", event => {
   document.querySelector('[data-action="mobile"]')?.setAttribute("aria-label", "Open navigation");
 });
 window.addEventListener("popstate", route);
+
+async function prepareSignAndSubmit(method, args, potId = null) {
+  if (!state.wallet) {
+    throw new Error("Connect and authenticate your wallet before continuing.");
+  }
+  const kit = await getStellarKit();
+  await assertWalletContext(kit, state.wallet);
+  const prepareResponse = await fetch("/api/contracts/prepare", {
+    method:"POST",
+    credentials:"include",
+    headers:{ "Content-Type":"application/json" },
+    body:JSON.stringify({ method,args,potId,source:state.wallet })
+  });
+  if (!prepareResponse.ok) {
+    const payload = await prepareResponse.json().catch(() => ({}));
+    throw new Error(payload.error || "Couldn't prepare the contract transaction.");
+  }
+  const prepared = await prepareResponse.json();
+  if (prepared.networkPassphrase !== TESTNET_PASSPHRASE) {
+    throw new Error("The transaction is not configured for Stellar Testnet.");
+  }
+  await assertWalletContext(kit, state.wallet);
+  const signed = await kit.signTransaction(prepared.xdr, {
+    address:state.wallet,
+    networkPassphrase:prepared.networkPassphrase
+  });
+  if (signed.signerAddress && signed.signerAddress !== state.wallet) {
+    throw new Error("The wallet signed with a different account. Reconnect and try again.");
+  }
+  let submitted = { id:prepared.id, status:"UNRESOLVED", hash:null };
+  try {
+    const submitResponse = await fetch("/api/contracts/submit", {
+      method:"POST",
+      credentials:"include",
+      headers:{ "Content-Type":"application/json" },
+      body:JSON.stringify({ id:prepared.id, signedXdr:signed.signedTxXdr, potId })
+    });
+    const payload = await submitResponse.json().catch(() => ({}));
+    if (submitResponse.ok) {
+      submitted = { ...payload, id:prepared.id };
+    } else if (submitResponse.status === 400 || submitResponse.status === 403) {
+      throw new Error(payload.error || "The signed transaction was rejected before submission.");
+    } else {
+      submitted = {
+        ...payload,
+        id:prepared.id,
+        status:"UNRESOLVED",
+        message:"The submission response was unavailable. Check the saved transaction status; do not sign again."
+      };
+    }
+  } catch (error) {
+    if (error instanceof TypeError) {
+      submitted.message = "The submission response was lost. Checking the saved transaction; do not sign again.";
+    } else {
+      throw error;
+    }
+  }
+  return waitForTransactionConfirmation(prepared.id, method, submitted);
+}
+
+async function waitForTransactionConfirmation(id, method, initialResult) {
+  const delays = [1000, 1500, 2500, 4000, 5000, 5000, 5000, 5000];
+  let latest = initialResult;
+  if (latest.status === "PREPARED" && !latest.hash) {
+    return {
+      ...latest,
+      status:"UNRESOLVED",
+      message:"No transaction hash is recorded. The network outcome is unknown; do not sign again."
+    };
+  }
+  for (const delay of delays) {
+    await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      const response = await fetch(`/api/contracts/transactions/${encodeURIComponent(id)}`, {
+        credentials:"include"
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return {
+          ...latest,
+          id,
+          status:"UNRESOLVED",
+          message:payload.error || "The saved transaction status is unavailable. Do not sign again."
+        };
+      }
+      latest = { ...payload, id };
+      if (latest.status === "FAILED") return latest;
+      if (latest.status === "SUCCESS" &&
+          (method !== "create_pot" || latest.potStateVerified === true)) return latest;
+      if (latest.status === "PREPARED" && !latest.hash) {
+        return {
+          ...latest,
+          status:"UNRESOLVED",
+          message:"No network transaction hash is recorded. Do not sign again until the outcome is checked."
+        };
+      }
+    } catch (error) {
+      latest = {
+        ...latest,
+        id,
+        status:"UNRESOLVED",
+        message:`Confirmation check is temporarily unavailable: ${error.message}`
+      };
+    }
+  }
+  return {
+    ...latest,
+    id,
+    status:"UNRESOLVED",
+    message:latest.status === "SUCCESS" && method === "create_pot"
+      ? "The transaction is confirmed, but contract state is not yet verified. Check again without signing another transaction."
+      : "Confirmation is taking longer than expected. Check transaction history without signing another transaction."
+  };
+}
+
+function showTransactionResult(label, result) {
+  const status = String(result.status || "").toUpperCase();
+  const detail = result.hash ? `: ${result.hash}` : "";
+  if (status === "SUCCESS" && result.potStateVerified !== false) {
+    toast(label === "Pot creation"
+      ? `Transaction confirmed; pot created on Stellar Testnet${detail}`
+      : `${label} confirmed on Stellar Testnet${detail}`);
+  } else if (status === "SUCCESS" && result.potStateVerified === false) {
+    toast(`${label} transaction is confirmed, but contract state is unavailable. ${result.contractReadError || "Check again without signing another transaction."}${detail}`);
+  } else if (status === "FAILED") {
+    toast(`${label} failed on Stellar Testnet. ${result.failureReason || "Review the confirmed transaction result."}`);
+  } else if (status === "PENDING") {
+    toast(`${label} is waiting for network confirmation${detail}`);
+  } else if (status === "PREPARED") {
+    toast(`${label} is prepared but not submitted. Check transaction history before continuing.`);
+  } else {
+    toast(result.message || `${label} confirmation is unresolved. Check transaction history without signing again${detail}`);
+  }
+}
+
+function transactionMayHaveBeenBroadcast(transaction) {
+  const status = String(transaction.status || "").toUpperCase();
+  if (status === "SUCCESS" || status === "FAILED") return false;
+  return Boolean(transaction.hash) ||
+    ["SUBMITTING", "SUBMITTED", "PENDING", "UNRESOLVED"].includes(status);
+}
 
 function shortWalletAddress(address) {
   return `${address.slice(0, 4)}…${address.slice(-4)}`;
@@ -123,6 +279,11 @@ function header() {
       </div>
     </div>
     <div class="profile-divider"></div>
+    <a href="/transactions" data-link="/transactions">Transaction history</a>
+    <a href="/notifications" data-link="/notifications">Notifications</a>
+    <div class="profile-divider"></div>
+    <button type="button" class="wallet-logout" data-action="reconnect"><span>Reconnect wallet</span></button>
+    <button type="button" class="wallet-logout" data-action="switch-wallet"><span>Switch wallet</span></button>
     <button type="button" class="wallet-logout" data-action="logout"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 17l5-5-5-5M15 12H3m9-8h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/></svg><span>Log out</span></button>
   </div>` : "";
   return `<header class="topbar ${state.mobileOpen ? "menu-open" : ""}">
@@ -185,6 +346,7 @@ function actionHandler(event) {
     event.currentTarget.setAttribute("aria-label", state.mobileOpen ? "Close navigation" : "Open navigation");
   }
   if (action === "connect") connectWallet();
+  if (action === "reconnect") connectWallet();
   if (action === "close-wallet") closeWalletModal();
   if (action === "wallet-options") {
     const options = document.querySelector("#walletOptions");
@@ -205,11 +367,20 @@ function actionHandler(event) {
     }
   }
   if (action === "logout") logoutWallet();
+  if (action === "switch-wallet") switchWallet();
   if (action === "demo-step") {
     document.querySelectorAll("[data-action='demo-step']").forEach(b => b.classList.toggle("active", b === event.currentTarget));
     document.querySelector(".demo-panel").innerHTML = demoContent(Number(event.currentTarget.dataset.step));
   }
-  if (action === "focusJoin") document.querySelector("#heroPotId")?.focus();
+  if (action === "toggle-info") {
+    const button = event.currentTarget;
+    const panel = document.getElementById(button.getAttribute("aria-controls"));
+    if (!panel) return;
+    const shouldOpen = panel.hidden;
+    closeInfoPopovers();
+    panel.hidden = !shouldOpen;
+    button.setAttribute("aria-expanded", String(shouldOpen));
+  }
   if (action === "copy") copyText(event.currentTarget.dataset.copy);
 }
 
@@ -217,21 +388,29 @@ function connectWallet() {
   openWalletModal();
 }
 
-async function logoutWallet() {
+async function logoutWallet(message = "Logged out") {
   try {
     const response = await fetch("/api/auth/logout", { method:"POST", credentials:"include" });
     if (!response.ok) throw new Error("Logout request failed");
   } catch (_) {
     toast("Couldn't log out. Please try again.");
-    return;
+    return false;
   }
   if (stellarKit) await stellarKit.disconnect().catch(() => {});
   state.wallet = null;
   state.profileOpen = false;
   state.moreOpen = false;
   state.mobileOpen = false;
-  toast("Logged out");
+  toast(message);
   route();
+  return true;
+}
+
+async function switchWallet() {
+  if (walletRequestPending) return;
+  if (await logoutWallet("Wallet disconnected. Select the account you want to use.")) {
+    await openWalletModal();
+  }
 }
 
 let stellarKit = null;
@@ -247,6 +426,39 @@ async function getStellarKit() {
   return stellarKit;
 }
 
+async function assertWalletContext(kit, expectedAddress) {
+  const module = kit.selectedModule;
+  if (!module) throw new Error("Select and connect your wallet again before continuing.");
+  const [account, network] = await Promise.all([
+    module.getAddress({ skipRequestAccess:true }),
+    kit.getNetwork()
+  ]);
+  if (network?.networkPassphrase !== TESTNET_PASSPHRASE) {
+    if (state.wallet) await logoutWallet("Wallet network changed. Reconnect on Stellar Testnet.");
+    throw new Error("Switch your wallet to Stellar Testnet before continuing.");
+  }
+  if (!account?.address || account.address !== expectedAddress) {
+    if (state.wallet) {
+      await logoutWallet("Wallet account changed. Reconnect to authenticate the selected account.");
+    }
+    throw new Error("The selected wallet account changed. Reconnect and try again.");
+  }
+}
+
+async function checkConnectedWalletContext() {
+  if (!state.wallet || !stellarKit || walletRequestPending) return;
+  try {
+    await assertWalletContext(stellarKit, state.wallet);
+  } catch (error) {
+    if (state.wallet) toast(error.message || "Couldn't verify the connected wallet.");
+  }
+}
+
+window.addEventListener("focus", checkConnectedWalletContext);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) checkConnectedWalletContext();
+});
+
 async function openWalletModal() {
   const modal = document.querySelector("#walletModal");
   if (!modal) return;
@@ -260,7 +472,7 @@ async function openWalletModal() {
     await getStellarKit();
     const varial = stellarKitModules.find(module => module.productId === "varial");
     const available = varial ? await varial.isAvailable() : false;
-    document.querySelector("#varialStatus").textContent = available ? "Installed" : "";
+    document.querySelector("#varialStatus").textContent = available ? "Detected" : "Not detected";
     if (varial?.productIcon) document.querySelector("#varialIcon").src = varial.productIcon;
     status.textContent = "";
     const optionOrder = ["albedo", "xbull", "lobstr"];
@@ -299,13 +511,14 @@ function bindWalletModal() {
 }
 
 async function connectWalletProvider(providerId) {
-  if (walletRequestPending || state.wallet) return;
+  if (walletRequestPending) return;
   walletRequestPending = true;
   const status = document.querySelector("#walletModalStatus");
   status.classList.remove("error");
   status.textContent = "Waiting for wallet confirmation…";
   let authenticated = false;
   let kit = null;
+  const existingWallet = state.wallet;
   try {
     kit = await getStellarKit();
     const module = stellarKitModules.find(item => item.productId === providerId);
@@ -316,9 +529,22 @@ async function connectWalletProvider(providerId) {
       status.textContent = `${module.productName} wallet not found. Install it and try again.`;
       return;
     }
+    kit.setNetwork(TESTNET_PASSPHRASE);
     kit.setWallet(providerId);
+    const network = await kit.getNetwork();
+    if (network?.networkPassphrase !== TESTNET_PASSPHRASE) {
+      throw new Error("Switch your wallet to Stellar Testnet before connecting.");
+    }
     const result = await kit.fetchAddress();
     if (!result?.address) throw new Error("No account address was returned.");
+    await assertWalletContext(kit, existingWallet || result.address);
+    if (existingWallet) {
+      authenticated = true;
+      closeWalletModal();
+      toast("Wallet reconnected");
+      route();
+      return;
+    }
     status.textContent = "Verify wallet ownership…";
     const challengeResponse = await fetch("/api/auth/challenge", {
       method:"POST",
@@ -331,6 +557,9 @@ async function connectWalletProvider(providerId) {
       address:result.address,
       networkPassphrase:challenge.networkPassphrase
     });
+    if (signed.signerAddress && signed.signerAddress !== result.address) {
+      throw new Error("The wallet signed with a different account.");
+    }
     const verifyResponse = await fetch("/api/auth/verify", {
       method:"POST",
       headers:{ "Content-Type":"application/json" },
@@ -340,6 +569,7 @@ async function connectWalletProvider(providerId) {
     if (!verifyResponse.ok) throw new Error("Wallet ownership verification failed.");
     const verifiedSession = await verifyResponse.json();
     if (verifiedSession.address !== result.address) throw new Error("Wallet ownership verification failed.");
+    await assertWalletContext(kit, result.address);
     authenticated = true;
     state.wallet = result.address;
     state.mobileOpen = false;
@@ -354,14 +584,27 @@ async function connectWalletProvider(providerId) {
     }
     const cancelled = isWalletCancellation(error);
     status.classList.toggle("error", !cancelled);
-    status.textContent = cancelled ? "Connection cancelled." : "Couldn't connect. Please try again.";
+    status.textContent = cancelled ? "Connection cancelled." : error.message || "Couldn't connect. Please try again.";
   } finally {
     walletRequestPending = false;
   }
 }
 
 function copyText(text) {
-  navigator.clipboard?.writeText(text).then(() => toast("Copied")).catch(() => toast("Copy unavailable"));
+  if (!navigator.clipboard?.writeText) {
+    toast("Copy unavailable");
+    return;
+  }
+  navigator.clipboard.writeText(text).then(() => toast("Copied")).catch(() => toast("Copy unavailable"));
+}
+
+function infoHint(id, label, description) {
+  return `<span class="info-wrap">
+    <button class="info-button" type="button" data-action="toggle-info" aria-label="More information about ${esc(label)}" aria-expanded="false" aria-controls="${esc(id)}">
+      <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.25"></circle><path d="M10 9v4m0-6h.01"></path></svg>
+    </button>
+    <span class="info-description" id="${esc(id)}" hidden>${esc(description)}</span>
+  </span>`;
 }
 
 function toast(message) {
@@ -389,7 +632,7 @@ function walletModal() {
       <h2 id="walletModalTitle">Connect with GTpot</h2>
       <div id="walletModalStatus" class="wallet-modal-status" role="status"></div>
       <button class="wallet-primary" type="button" data-wallet="varial">
-        <span class="wallet-name"><img id="varialIcon" alt="" src=""><span>Varial</span></span><small id="varialStatus"></small>
+        <span class="wallet-name"><img id="varialIcon" alt="" src=""><span>Varial (formerly Freighter)</span></span><small id="varialStatus"></small>
       </button>
       <button class="wallet-options-toggle" type="button" data-action="wallet-options">More wallet options <span class="chevron" aria-hidden="true"></span></button>
       <div class="wallet-options" id="walletOptions" hidden></div>
@@ -403,17 +646,20 @@ function renderHome() {
     <section class="hero">
       <div class="hero-art"></div>
       <div class="shell hero-inner">
-        <h1>One better way<br>to save together.</h1>
-        <p class="hero-desc">Group Savings made simple and accessible with GTpot.</p>
+        <h1>one better way<br>to save together.</h1>
+        <p class="hero-desc">Group savings made simple with GTpot powered by Stellar</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="/pots/create" data-link="/pots/create">＋ Create Pot</a>
           <a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a>
         </div>
-        <form class="join-command" id="heroJoin">
-          <span class="prompt">›</span>
-          <input id="heroPotId" name="pot" placeholder="Enter Pot ID or invitation link" aria-label="Enter Pot ID or invitation link">
-          <button type="submit" aria-label="View Pot">→</button>
-        </form>
+        <div class="join-command">
+          <span class="sr-only">${SETUP_COMMAND}</span>
+          <button class="command-copy" type="button" data-action="copy" data-copy="${SETUP_COMMAND}" aria-label="Copy setup command" title="Copy setup command">
+            <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="7" y="7" width="10" height="10" rx="2"></rect><path d="M13 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h1"></path></svg>
+          </button>
+          <span class="prompt" aria-hidden="true">&gt;</span>
+          <span class="command-text" aria-hidden="true"><span class="command-measure">${SETUP_COMMAND}</span><span class="command-output" data-command-output></span></span>
+        </div>
       </div>
     </section>
     <section class="section" id="how-it-works">
@@ -424,16 +670,35 @@ function renderHome() {
     </section>
     ${statisticsSection()}
     ${faq(false)}
-    <section class="final-cta"><div class="shell cta-inner"><div><h2>Pot in. Pay out.</h2><p>Create a savings pot of your own or join an existing circle.</p></div><div class="cta-actions"><a class="btn btn-light" href="/pots/create" data-link="/pots/create">＋ Create Pot</a><a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a></div></div></section>
+    <section class="final-cta"><div class="shell cta-inner"><div><h2>pot in. pay out.</h2><p>Create a savings pot of your own or join an existing circle.</p></div><div class="cta-actions"><a class="btn btn-light" href="/pots/create" data-link="/pots/create">＋ Create Pot</a><a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a></div></div></section>
   </main>`);
-  document.querySelector("#heroJoin")?.addEventListener("submit", event => {
-    event.preventDefault();
-    const value = new FormData(event.currentTarget).get("pot");
-    navigate(value ? `/pots/join?potId=${encodeURIComponent(value)}` : "/pots/join");
-  });
+  animateSetupCommand();
   document.querySelectorAll("[data-faq]").forEach(b => b.addEventListener("click", () => b.closest(".faq-item").classList.toggle("open")));
   bindGlobalActions();
   setupHowItWorksChat();
+}
+
+function animateSetupCommand() {
+  const output = document.querySelector("[data-command-output]");
+  if (!output) return;
+  clearTimeout(commandTypingTimer);
+  output.textContent = "";
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    output.textContent = SETUP_COMMAND;
+    return;
+  }
+  let index = 0;
+  const typeNextCharacter = () => {
+    if (!output.isConnected) return;
+    index += 1;
+    output.textContent = SETUP_COMMAND.slice(0, index);
+    if (index < SETUP_COMMAND.length) {
+      commandTypingTimer = setTimeout(typeNextCharacter, 32);
+    } else {
+      commandTypingTimer = null;
+    }
+  };
+  commandTypingTimer = setTimeout(typeNextCharacter, 32);
 }
 
 function chatInterface() {
@@ -451,12 +716,12 @@ function statisticsSection() {
   return `<section class="statistics-section">
     <div class="shell">
       <h2>Built for clear turns.</h2>
-      <p class="statistics-subtitle">GTpot contributions, payouts and transaction records are powered by Stellar.</p>
+      <p class="statistics-subtitle">Fixed contributions and sequential payouts keep every savings circle easy to follow.</p>
       <div class="statistics-grid">
-        <div class="stat"><strong>100%</strong><span>CONTRIBUTIONS</span><small>RECORDED ON-CHAIN</small></div>
-        <div class="stat"><strong>1 / 1</strong><span>PAYOUT ROTATION</span><small>ONE PAYOUT PER MEMBER, PER CYCLE</small></div>
-        <div class="stat"><strong>1 : 1</strong><span>FIXED CONTRIBUTION</span><small>SAME AMOUNT FOR EVERY MEMBER, EVERY ROUND</small></div>
-        <div class="stat"><strong>1+</strong><span>SUPPORTED ASSET</span><small>XLM/USDC ON STELLAR</small></div>
+        <div class="stat"><strong>XLM</strong><span>SUPPORTED ASSET</span><small>TESTNET MVP ASSET</small></div>
+        <div class="stat"><strong>Fixed</strong><span>CONTRIBUTIONS</span><small>SAME AMOUNT EACH ROUND</small></div>
+        <div class="stat"><strong>Sequential</strong><span>PAYOUT ORDER</span><small>CREATOR FIRST, THEN MEMBERS</small></div>
+        <div class="stat"><strong>Manual</strong><span>ROUND CONTROL</span><small>NO AUTOMATIC PAYMENTS</small></div>
       </div>
     </div>
   </section>`;
@@ -598,7 +863,7 @@ function faq(full) {
   return `<section class="section" id="faq"><div class="shell faq"><div><h2>Frequently Asked Questions</h2></div><div>${items.map(([q,a])=>`<div class="faq-item"><button data-faq>${esc(q)} <span>＋</span></button><p>${esc(a)}</p></div>`).join("")}${full ? "" : '<br><a class="btn btn-outline" href="/learn#faq" data-link="/learn#faq">View All FAQs ›</a>'}</div></div></section>`;
 }
 
-function renderPots() {
+async function renderPots() {
   if (!state.wallet) {
     renderShell(`<main class="pots-sign-in"><div class="pots-sign-in-inner">
       <img class="pots-sign-in-logo" src="${logoWhite}" alt="GTpot">
@@ -608,8 +873,62 @@ function renderPots() {
     bindGlobalActions();
     return;
   }
-  const pots = demoPots();
-  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>My Pots</h1><p>Pot information is saved in this browser.</p></div><div class="pot-actions"><a class="btn btn-primary" href="/pots/create" data-link="/pots/create">＋ Create Pot</a><a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a></div></div><span class="prototype-label">XLM · Stellar Testnet</span><div class="tabs"><button class="active">All Pots</button><button>Active</button><button>Completed</button></div>${pots.length ? `<div class="pot-grid">${pots.map(p=>potCard(p)).join("")}</div>` : `<div class="notice"><strong>No pots in this browser</strong><p>Create a pot or enter a Pot ID to view its details.</p></div>`}</div></main>`);
+  let pots = [];
+  let loadError = null;
+  try {
+    const response = await fetch("/api/pots", { credentials:"include" });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || "Couldn't load your pots.");
+    }
+    const payload = await response.json();
+    const potRecords = window.GTpotPotUtils.partitionPotRecords(payload.pots || []);
+    pots = [...potRecords.confirmed, ...potRecords.unconfirmed].map(p => {
+      const onChainState = p.onChainState || p.on_chain_state || null;
+      const contribution = p.fixedContribution ?? p.fixed_contribution ??
+        p.contributionAmount ?? p.contribution_amount;
+      const onChain = p.onChain === true || p.on_chain === true;
+      return {
+        id:p.potId || p.pot_id,
+        name:p.name,
+        onChainState,
+        onChainStateError:p.onChainStateError || p.on_chain_state_error || null,
+        status:onChain ? p.status : "Creation not confirmed",
+        amount:contribution == null ? "Not set" : formatXlm(contribution),
+        onChain,
+        contributionFrequency:p.contributionFrequency || p.contribution_frequency || null,
+        scheduleAnchorRound:p.scheduleAnchorRound || p.schedule_anchor_round || null,
+        scheduleAnchorAt:p.scheduleAnchorAt || p.schedule_anchor_at || null
+      };
+    });
+  } catch (error) {
+    loadError = error.message || "Couldn't load your pots.";
+  }
+  const confirmedPots = pots.filter(pot => pot.onChain);
+  const unconfirmedPots = pots.filter(pot => !pot.onChain);
+  const potList = confirmedPots.length
+    ? `<div class="pot-grid">${confirmedPots.map(pot => potCard(pot)).join("")}</div>`
+    : `<div class="notice"><strong>No confirmed on-chain pots</strong><p>Application metadata alone does not establish a pot on Stellar.</p></div>`;
+  const unconfirmedList = unconfirmedPots.length
+    ? `<section class="section" data-unconfirmed-records><h2>Unconfirmed application records</h2><p>These records have no verified on-chain pot state.</p><div class="history-list">${unconfirmedPots.map(pot => `<article class="notice history-item"><div><strong>${esc(pot.name)}</strong><p>Pot ID <code>${esc(pot.id)}</code> · Creation not confirmed</p></div><a class="btn btn-outline" href="/pots/${esc(pot.id)}" data-link="/pots/${esc(pot.id)}">Check record</a></article>`).join("")}</div></section>`
+    : "";
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>My Pots</h1><p>Application metadata; on-chain contract state remains authoritative.</p></div><div class="pot-actions"><a class="btn btn-primary" href="/pots/create" data-link="/pots/create">＋ Create Pot</a><a class="btn btn-outline" href="/pots/join" data-link="/pots/join">Join Pot</a></div></div><span class="prototype-label">XLM · Stellar Testnet</span><div class="tabs"><button class="active" type="button" data-pot-filter="all">All Pots</button><button type="button" data-pot-filter="active">Active</button><button type="button" data-pot-filter="completed">Completed</button></div>${loadError ? `<div class="notice error"><strong>Pots unavailable</strong><p>${esc(loadError)}</p></div>` : `${potList}${unconfirmedList}`}</div></main>`);
+  document.querySelectorAll("[data-pot-filter]").forEach(button => {
+    button.onclick = () => {
+      document.querySelectorAll("[data-pot-filter]").forEach(tab => tab.classList.toggle("active", tab === button));
+      const filter = button.dataset.potFilter;
+      document.querySelectorAll("[data-pot-record]").forEach(card => {
+        const completed = String(card.dataset.potStatus).toLowerCase() === "completed";
+        card.hidden = filter === "active"
+          ? completed
+          : filter === "completed"
+            ? !completed
+            : false;
+      });
+      const unconfirmed = document.querySelector("[data-unconfirmed-records]");
+      if (unconfirmed) unconfirmed.hidden = filter !== "all";
+    };
+  });
 }
 
 function demoPots() {
@@ -617,7 +936,75 @@ function demoPots() {
 }
 
 function potCard(p) {
-  return `<article class="pot-card"><h3>${esc(p.name)}</h3><div class="pot-card-meta">${esc(p.status || "Awaiting members")} · Round 1 of ${Number(p.members)}</div><div class="progress"><span style="width:${p.received ? 80 : 0}%"></span></div><dl><dt>Contribution</dt><dd>${esc(p.amount)} XLM</dd><dt>Members</dt><dd>${esc(p.members)}</dd></dl><a class="btn btn-outline" href="/pots/${esc(p.id)}" data-link="/pots/${esc(p.id)}">View Pot</a></article>`;
+  const chain = p.onChainState;
+  const activeCount = Number(chain?.active_count);
+  const targetCount = Number(chain?.target_count);
+  const membership = window.GTpotPotUtils.membershipProgress(activeCount, targetCount);
+  const funding = window.GTpotPotUtils.fundingProgress(
+    chain?.contribution_count,
+    chain?.fixed_contribution,
+    targetCount
+  );
+  const memberProgress = membership
+    ? `<div class="pot-progress-group"><div class="pot-progress-label"><span>Members joined</span><strong>${membership.current} of ${membership.total} joined</strong></div><div class="progress" role="progressbar" aria-label="Members joined" aria-valuemin="0" aria-valuemax="${membership.total}" aria-valuenow="${membership.current}"><span style="width:${membership.percent}%"></span></div></div>`
+    : `<p class="pot-card-meta">Membership progress unavailable</p>`;
+  const fundingProgress = funding
+    ? `<div class="pot-progress-group"><div class="pot-progress-label"><span>${esc(fundingProgressLabel(chain.lifecycle))}</span><strong>${esc(formatXlm(funding.contributed))} of ${esc(formatXlm(funding.target))}</strong></div><div class="progress" role="progressbar" aria-label="${esc(fundingProgressLabel(chain.lifecycle))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${funding.percent}"><span style="width:${funding.percent}%"></span></div><p class="pot-card-meta">${esc(formatXlm(funding.remaining))} remaining</p></div>`
+    : `<p class="pot-card-meta">Funding progress unavailable</p>`;
+  const frequencyMarkup = window.GTpotPotUtils.isContributionFrequency(p.contributionFrequency)
+    ? `<dt>Schedule</dt><dd>${esc(window.GTpotPotUtils.CONTRIBUTION_FREQUENCIES[p.contributionFrequency])}</dd>`
+    : "";
+  const stateError = !chain
+    ? `<p class="pot-card-meta">${esc(p.onChainStateError || "Live contract state is unavailable.")}</p>`
+    : "";
+  return `<article class="pot-card" data-pot-record data-on-chain="${p.onChain ? "true" : "false"}" data-pot-status="${esc(chain ? potLifecycleName(chain.lifecycle) : p.status || "")}"><h3>${esc(p.name)}</h3><p class="pot-card-meta">Pot ID <code>${esc(p.id)}</code></p><div class="pot-card-meta">${esc(chain ? potLifecycleName(chain.lifecycle) : p.status || "Contract state unavailable")}</div>${stateError}${memberProgress}${fundingProgress}<dl><dt>Contribution</dt><dd>${esc(p.amount)}</dd>${frequencyMarkup}</dl><a class="btn btn-outline" href="/pots/${esc(p.id)}" data-link="/pots/${esc(p.id)}">View Pot</a></article>`;
+}
+
+function formatXlm(stroops) {
+  return window.GTpotPotUtils.formatXlm(stroops);
+}
+
+function displayChainValue(value, fallback = "Not observed") {
+  if (value == null) return fallback;
+  if (typeof value === "object") return value.name || fallback;
+  return String(value);
+}
+
+function potLifecycleName(value) {
+  const lifecycle = typeof value === "object" ? value?.name : value;
+  const names = {
+    1: "Awaiting members",
+    2: "Ready to start",
+    3: "Round active",
+    4: "Ready for payout",
+    5: "Round completed",
+    6: "Completed",
+    7: "Failure review",
+    8: "Refund in progress",
+    9: "Failed and refunded",
+    10: "Burn refund in progress",
+    11: "Burned",
+    AwaitingMembers: "Awaiting members",
+    Ready: "Ready to start",
+    Collecting: "Round active",
+    PayoutReady: "Ready for payout",
+    BetweenRounds: "Round completed",
+    FailureReview: "Failure review",
+    RefundInProgress: "Refund in progress",
+    FailedRefunded: "Failed and refunded",
+    BurnRefundInProgress: "Burn refund in progress"
+  };
+  return names[lifecycle] || String(lifecycle || "");
+}
+
+function fundingProgressLabel(lifecycle) {
+  const status = potLifecycleName(lifecycle);
+  if (status === "Round active" || status === "Ready for payout" ||
+      status === "Failure review" || status === "Refund in progress" ||
+      status === "Burn refund in progress") return "Current round funding";
+  if (status === "Completed") return "Final round funding";
+  if (status === "Round completed") return "Last round funding";
+  return "Next round funding";
 }
 
 function renderCreate() {
@@ -625,44 +1012,192 @@ function renderCreate() {
     const count = index + 3;
     return `<option value="${count}"${count === 5 ? " selected" : ""}>${count} members</option>`;
   }).join("");
-  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><span class="prototype-label">No blockchain transaction</span><h1>Create a pot</h1><p>Set up your savings circle and define the contribution amount.</p></div></div><div class="form-layout"><form class="form-card" id="createForm"><div class="field"><label for="potName">Pot name</label><input id="potName" name="potName" required maxlength="50" placeholder="Enter pot name"><small>Choose a name that helps members identify your pot.</small></div><div class="field"><label for="amount">Contribution amount (XLM)</label><input id="amount" name="amount" type="number" min="1" step="0.0000001" required placeholder="Enter amount"><small>The fixed amount each member contributes per round.</small></div><div class="field"><label for="members">Number of members</label><select id="members" name="members" required>${memberOptions}</select><small>Choose 3–10 members, including you as the pot creator.</small></div><div class="field"><label>Asset</label><input value="XLM" disabled></div><div class="notice"><strong>How your pot works</strong><ul><li>You are the first member and first payout recipient.</li><li>Other members receive payouts in the order they join.</li><li>All configured members must join before the first round begins.</li></ul></div><br><button class="btn btn-primary" type="submit">Review & Create</button> <button class="btn btn-outline" type="button" data-action="cancel">Cancel</button></form><aside class="summary"><h3>Pot summary</h3><div class="summary-row"><span>Contribution</span><strong id="summaryAmount">— XLM</strong></div><div class="summary-row"><span>Members</span><strong id="summaryMembers">5</strong></div><div class="summary-row"><span>Rounds</span><strong id="summaryRounds">5</strong></div><div class="summary-row"><span>Payout / round</span><strong id="summaryPayout">— XLM</strong></div><p><small>Calculations exclude applicable network fees. Contract limits and precision require verification.</small></p></aside></div></div></main>`);
+  const frequencyOptions = Object.entries(window.GTpotPotUtils.CONTRIBUTION_FREQUENCIES)
+    .map(([value, label]) => `<option value="${value}"${value === "7d" ? " selected" : ""}>${label}</option>`)
+    .join("");
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><span class="prototype-label">Stellar Testnet</span><h1>Create a pot</h1><p>Set up your savings circle and define the contribution amount.</p></div></div><div class="form-layout"><form class="form-card" id="createForm"><div class="field"><label for="potName">Pot name</label><input id="potName" name="potName" required maxlength="50" placeholder="Enter pot name"><small>Choose a name that helps members identify your pot.</small></div><div class="field"><label for="amount">Contribution amount (XLM)</label><input id="amount" name="amount" type="number" min="1" step="0.0000001" required placeholder="Enter amount"><small>The fixed amount each member contributes per round.</small></div><div class="field"><label for="members">Number of members</label><select id="members" name="members" required>${memberOptions}</select><small>Choose 3–10 members, including you as the pot creator.</small></div><div class="field"><label for="contributionFrequency">Contribution frequency</label><select id="contributionFrequency" name="contributionFrequency" required>${frequencyOptions}</select><small>This is a displayed group schedule only; contribution timing is not enforced by the contract.</small></div><div class="field"><label>Asset</label><input value="XLM" disabled></div><div class="notice"><strong>How your pot works</strong><ul><li>You are the first member and first payout recipient.</li><li>Other members receive payouts in the order they join.</li><li>All configured members must join before the first round begins.</li></ul></div><div id="createTransactionStatus" aria-live="polite"></div><br><button class="btn btn-primary" type="submit">Review & Create</button> <button class="btn btn-outline" type="button" data-action="cancel">Cancel</button></form><aside class="summary"><h3>Pot summary</h3><div class="summary-row"><span>Contribution</span><strong id="summaryAmount">— XLM</strong></div><div class="summary-row"><span>Members</span><strong id="summaryMembers">5</strong></div><div class="summary-row"><span>Rounds</span><strong id="summaryRounds">5</strong></div><div class="summary-row"><span>Payout / round</span><strong id="summaryPayout">— XLM</strong></div><div class="summary-row"><span>Contribution frequency</span><strong id="summaryFrequency">Every 7 days</strong></div><p><small>Calculations exclude applicable network fees. Contract limits and precision require verification.</small></p></aside></div></div></main>`);
   bindGlobalActions();
   const form = document.querySelector("#createForm");
+  const submitButton = form.querySelector('button[type="submit"]');
+  let creating = false;
+  let draftPot = null;
+  let draftInput = null;
   const update = () => {
     const amount = Number(form.amount.value || 0);
     const members = Number(form.members.value);
-    document.querySelector("#summaryAmount").textContent = `${amount || "—"} XLM`;
+    const fixedStroops = Number.isFinite(amount) ? Math.round(amount * 10_000_000) : 0;
+    document.querySelector("#summaryAmount").textContent = fixedStroops > 0 ? formatXlm(fixedStroops) : "— XLM";
     document.querySelector("#summaryMembers").textContent = members;
     document.querySelector("#summaryRounds").textContent = members;
-    document.querySelector("#summaryPayout").textContent = amount ? `${amount * members} XLM` : "— XLM";
+    document.querySelector("#summaryPayout").textContent = fixedStroops > 0 ? formatXlm(fixedStroops * members) : "— XLM";
+    document.querySelector("#summaryFrequency").textContent =
+      window.GTpotPotUtils.CONTRIBUTION_FREQUENCIES[form.contributionFrequency.value] || "Not set";
   };
   form.addEventListener("input", update);
   form.addEventListener("change", update);
-  form.onsubmit = event => {
-    event.preventDefault();
-    if (!state.wallet) {
-      toast("Pot details are saved in this browser.");
+  const checkPendingCreation = async () => {
+    submitButton.disabled = true;
+    submitButton.textContent = "Checking transaction status…";
+    const statusContainer = document.querySelector("#createTransactionStatus");
+    statusContainer.innerHTML = "";
+    try {
+      const response = await fetch("/api/transactions?limit=100", { credentials:"include" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "Transaction status is unavailable.");
+      const pending = (payload.transactions || []).find(transaction =>
+        transaction.method === "create_pot" && transactionMayHaveBeenBroadcast(transaction));
+      if (pending) {
+        statusContainer.innerHTML =
+          `<div class="notice error"><strong>Pot creation outcome unresolved</strong><p>Check <a href="/transactions" data-link="/transactions">transaction history</a> before creating another Pot.</p></div>`;
+        submitButton.textContent = "Check transaction status";
+        return;
+      }
+      submitButton.disabled = false;
+      submitButton.textContent = "Review & Create";
+    } catch (error) {
+      statusContainer.innerHTML =
+        `<div class="notice error"><strong>Transaction status unavailable</strong><p>${esc(error.message)} Retry after the connection recovers.</p><button class="btn btn-outline" id="retryCreateStatus" type="button">Retry status check</button></div>`;
+      statusContainer.querySelector("#retryCreateStatus").onclick = checkPendingCreation;
+      submitButton.textContent = "Status unavailable";
     }
-    const data = new FormData(form);
-    const id = `GT-DEMO-${Math.floor(1000 + Math.random()*9000)}`;
-    const pot = { id, name: data.get("potName"), amount: data.get("amount"), members: data.get("members"), status:"Awaiting members" };
-    const pots = demoPots(); pots.push(pot); localStorage.setItem("gtpot-demo-pots", JSON.stringify(pots));
-    navigate(`/pots/${id}`);
+  };
+  if (state.wallet) checkPendingCreation();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (creating) return;
+    if (!state.wallet) { toast("Connect and authenticate your wallet before creating a pot."); return; }
+    creating = true;
+    submitButton.disabled = true;
+    submitButton.textContent = "Preparing transaction…";
+    let keepLocked = false;
+    try {
+      const data = new FormData(form);
+      const createInput = {
+        name:data.get("potName"),
+        targetCount:Number(data.get("members")),
+        contributionAmount:Number(data.get("amount")),
+        contributionFrequency:data.get("contributionFrequency")
+      };
+      if (!draftPot || JSON.stringify(createInput) !== JSON.stringify(draftInput)) {
+        const response = await fetch("/api/pots", {
+          method:"POST",
+          credentials:"include",
+          headers:{ "Content-Type":"application/json" },
+          body:JSON.stringify(createInput)
+        });
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          throw new Error(payload.error || "Couldn't create pot.");
+        }
+        const payload = await response.json();
+        draftPot = payload.pot;
+        draftInput = createInput;
+      }
+      const pot = draftPot;
+      const potId = pot.potId || pot.pot_id;
+      const fixedContribution = String(pot.fixedContribution ?? pot.fixed_contribution ??
+        Math.round(Number(data.get("amount")) * 10_000_000));
+      const result = await prepareSignAndSubmit("create_pot", [
+        potId,
+        pot.name,
+        String(fixedContribution),
+        Number(data.get("members")),
+        state.wallet
+      ], potId);
+      showTransactionResult("Pot creation", result);
+      if (String(result.status).toUpperCase() === "SUCCESS" && result.potStateVerified === true) {
+        navigate(`/pots/${encodeURIComponent(potId)}`);
+        return;
+      }
+      if (String(result.status || "").toUpperCase() !== "FAILED") {
+        keepLocked = true;
+        submitButton.textContent = "Check transaction status";
+        document.querySelector("#createTransactionStatus").innerHTML =
+          `<div class="notice error"><strong>Pot creation outcome unresolved</strong><p>Check <a href="/transactions" data-link="/transactions">transaction history</a> before creating or signing another Pot.</p></div>`;
+      }
+    } catch (error) {
+      toast(error.message || "Couldn't prepare the pot transaction.");
+    } finally {
+      creating = false;
+      if (!keepLocked) {
+        submitButton.disabled = false;
+        submitButton.textContent = "Review & Create";
+      }
+    }
   };
   document.querySelector('[data-action="cancel"]').onclick = () => navigate("/pots");
 }
 
+function parseJoinReference(value) {
+  const text = String(value || "").trim();
+  try {
+    const url = new URL(text, location.origin);
+    if (url.searchParams.has("potId")) {
+      return {
+        potId:url.searchParams.get("potId").trim(),
+        invitee:url.searchParams.get("invitee")
+      };
+    }
+  } catch (_) {}
+  return { potId:text, invitee:null };
+}
+
+async function loadJoinPreview(potId, invitee) {
+  const container = document.querySelector("#joinPotPreview");
+  if (!container) return;
+  if (!/^POT-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(potId)) {
+    container.innerHTML = "";
+    return;
+  }
+  container.innerHTML = `<div class="notice"><strong>Resolving Pot details…</strong></div>`;
+  try {
+    const response = await fetch(`/api/pots/${encodeURIComponent(potId)}/preview`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || "Pot details are unavailable.");
+    const pot = payload.pot || {};
+    const onChain = payload.onChain || {};
+    const invitedWallet = invitee
+      ? `<p>Invitation wallet: <code>${esc(invitee)}</code>${state.wallet && state.wallet !== invitee ? " — switch to this wallet before joining." : ""}</p>`
+      : "";
+    container.innerHTML = `<article class="notice"><strong>${esc(pot.name || "Pot")}</strong><p>Pot ${esc(potId)} · ${esc(potLifecycleName(onChain.lifecycle))}</p><p>${esc(onChain.active_count)} of ${esc(pot.targetCount)} members · ${esc(formatXlm(pot.fixedContribution))} per round</p>${invitedWallet}<p>The selected wallet's invitation eligibility is checked by the contract when you join.</p></article>`;
+  } catch (error) {
+    container.innerHTML = `<div class="notice error"><strong>Pot details unavailable</strong><p>${esc(error.message || "Check the invitation link and try again.")}</p></div>`;
+  }
+}
+
 function renderJoin() {
   const params = new URLSearchParams(location.search);
-  renderShell(`<main class="page"><div class="shell" style="max-width:720px"><div class="page-heading"><div><span class="prototype-label">No on-chain join</span><h1>Join a pot</h1><p>Enter a Pot ID or invitation link to review the savings pot before joining.</p></div></div><form class="form-card" id="joinForm"><div class="field"><label for="joinId">Pot ID or invitation link</label><input id="joinId" name="joinId" required value="${esc(params.get("potId") || "")}" placeholder="Enter Pot ID or invitation link"></div><div class="join-agreement"><strong>Required agreement</strong><label><input type="checkbox" id="termsAcceptance" name="termsAccepted"> I accept the <a href="/terms" target="_blank" rel="noopener">Terms of Use</a>.</label><label><input type="checkbox" id="riskAcceptance" name="riskAccepted"> I acknowledge the <a href="/risk-disclosure" target="_blank" rel="noopener">Risk Disclosure</a>.</label><p>Terms and Risk acknowledgement are required before joining. <a href="/privacy" target="_blank" rel="noopener">Review the Privacy Policy</a>.</p></div><button class="btn btn-primary" type="submit">View Pot</button></form></div></main>`);
-  document.querySelector("#joinForm").addEventListener("submit", async event => {
+  const initialReference = parseJoinReference(location.href);
+  const initialPotId = params.get("potId") || initialReference.potId;
+  renderShell(`<main class="page"><div class="shell" style="max-width:720px"><div class="page-heading"><div><span class="prototype-label">Stellar Testnet</span><h1>Join a pot</h1><p>Enter a Pot ID or invitation link to join a savings circle.</p></div></div><div id="joinPotPreview"></div><form class="form-card" id="joinForm"><div class="field"><label for="joinId">Pot ID or invitation link</label><input id="joinId" name="joinId" required value="${esc(params.get("potId") ? location.href : initialPotId || "")}" placeholder="Enter Pot ID or invitation link"></div><div class="join-agreement"><strong>Required agreement</strong><label><input type="checkbox" id="termsAcceptance" name="termsAccepted"> I accept the <a href="/terms" target="_blank" rel="noopener">Terms of Use</a>.</label><label><input type="checkbox" id="riskAcceptance" name="riskAccepted"> I acknowledge the <a href="/risk-disclosure" target="_blank" rel="noopener">Risk Disclosure</a>.</label><p>Terms and Risk acknowledgement are required before joining. <a href="/privacy" target="_blank" rel="noopener">Review the Privacy Policy</a>.</p></div><button class="btn btn-primary" type="submit">Join Pot</button></form></div></main>`);
+  const form = document.querySelector("#joinForm");
+  const joinButton = form.querySelector('button[type="submit"]');
+  let joining = false;
+  const preview = () => {
+    const reference = parseJoinReference(document.querySelector("#joinId").value);
+    loadJoinPreview(reference.potId, reference.invitee || params.get("invitee"));
+  };
+  document.querySelector("#joinId").addEventListener("change", preview);
+  if (initialPotId) loadJoinPreview(initialPotId, params.get("invitee") || initialReference.invitee);
+  form.addEventListener("submit", async event => {
     event.preventDefault();
-    const id = new FormData(event.currentTarget).get("joinId").trim();
-    if (!id) return;
+    if (joining) return;
+    const reference = parseJoinReference(new FormData(form).get("joinId"));
+    const potId = reference.potId;
+    const invitee = reference.invitee || params.get("invitee");
+    if (!potId) return;
     const termsAccepted = document.querySelector("#termsAcceptance").checked;
     const riskAccepted = document.querySelector("#riskAcceptance").checked;
     if (!termsAccepted || !riskAccepted) {
       toast("Accept the Terms and acknowledge the Risk Disclosure to continue.");
+      return;
+    }
+    if (!/^POT-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(potId)) {
+      toast("Enter a valid Pot ID in the form POT-XXXXXXXX.");
+      return;
+    }
+    if (invitee && !/^G[A-Z2-7]{55}$/.test(invitee)) {
+      toast("The invitation link contains an invalid wallet reference.");
       return;
     }
     if (!state.wallet) {
@@ -670,36 +1205,649 @@ function renderJoin() {
       toast("Connect and authenticate your wallet before joining.");
       return;
     }
-    const match = id.match(/(?:potId=)([^&]+)/);
-    const potId = match ? match[1] : id;
+    if (invitee && invitee !== state.wallet) {
+      toast("This invitation is addressed to a different wallet. Switch to the invited wallet before joining.");
+      return;
+    }
+    joining = true;
+    joinButton.disabled = true;
+    joinButton.textContent = "Joining…";
+    let keepLocked = false;
     try {
       const response = await fetch("/api/legal/accept", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ potId, termsAccepted: true, riskAccepted: true })
+        method:"POST",
+        credentials:"include",
+        headers:{ "Content-Type":"application/json" },
+        body:JSON.stringify({ potId, termsAccepted:true, riskAccepted:true })
       });
       if (!response.ok) {
         const result = await response.json().catch(() => ({}));
-        toast(result.error || "Acceptance could not be recorded.");
+        throw new Error(result.error || "Acceptance could not be recorded.");
+      }
+      const submitted = await prepareSignAndSubmit("join_pot", [potId, state.wallet], potId);
+      showTransactionResult("Pot join", submitted);
+      const status = String(submitted.status || "").toUpperCase();
+      if (status === "SUCCESS" && submitted.potStateVerified === true) {
+        navigate(`/pots/${encodeURIComponent(potId)}`);
         return;
       }
-    } catch (_) {
-      toast("Acceptance could not be recorded. Please try again.");
-      return;
+      keepLocked = status !== "FAILED";
+      if (keepLocked) {
+        joinButton.textContent = "Check transaction status";
+        const historyLink = document.createElement("a");
+        historyLink.href = "/transactions";
+        historyLink.dataset.link = "/transactions";
+        historyLink.textContent = " View transaction history";
+        joinButton.insertAdjacentElement("afterend", historyLink);
+      }
+    } catch (error) {
+      toast(error.message || "Couldn't prepare the join transaction.");
+    } finally {
+      if (!keepLocked) {
+        joining = false;
+        joinButton.disabled = false;
+        joinButton.textContent = "Join Pot";
+      }
     }
-    navigate(`/pots/${encodeURIComponent(potId)}`);
   });
 }
 
-function renderPot(id) {
-  const pots = demoPots();
-  const pot = pots.find(p => p.id === id) || { id: id || "Unknown", name:"Savings pot", amount:"10", members:"5", status:"Awaiting members" };
-  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><span class="prototype-label">No live contract data</span><h1>${esc(pot.name)}</h1><p>Pot ID ${esc(pot.id)} · XLM · Stellar Testnet</p></div><a class="btn btn-outline" href="/pots" data-link="/pots">Back to My Pots</a></div><div class="notice"><strong>${esc(pot.status)}</strong> · Waiting for all members to join before the savings cycle can begin.</div><div class="pot-grid" style="margin-top:24px"><article class="pot-card"><h3>Round progress</h3><p>Round 1 of ${esc(pot.members)}</p><div class="progress"><span style="width:0"></span></div><dl><dt>Contribution</dt><dd>${esc(pot.amount)} XLM</dd><dt>Pot balance</dt><dd>0 XLM</dd></dl></article><article class="pot-card"><h3>Payout order</h3><ol><li>Creator (you)</li><li>Members join sequentially</li></ol><p class="pot-card-meta">Order locks when the savings cycle begins.</p></article></div><div class="form-card" style="margin-top:24px"><h3>Members</h3><div class="pot-card-meta">Member participation and transactions follow each savings round.</div></div></div></main>`);
+function bindPotActions(id, invitationStatuses = new Map()) {
+  document.querySelectorAll("[data-pot-action]").forEach(button => {
+    button.onclick = async () => {
+      if (button.disabled || button.dataset.submitting === "true") return;
+      if (!state.wallet) {
+        openWalletModal();
+        toast("Connect and authenticate your wallet before continuing.");
+        return;
+      }
+      const field = name => document.querySelector(`[data-pot-input="${name}"]`)?.value.trim();
+      const inviteeForButton = button.dataset.invitee;
+      const originalLabel = button.textContent;
+      button.dataset.submitting = "true";
+      button.disabled = true;
+      button.textContent = "Preparing transaction…";
+      let keepLocked = false;
+      try {
+        let method;
+        let args;
+        let label;
+        switch (button.dataset.potAction) {
+          case "invite-member":
+          case "replace-invitation": {
+            const invitee = inviteeForButton || field("invitee");
+            const status = invitationStatuses.get(invitee);
+            if (["Invited", "Invitation pending", "Revocation pending"].includes(status)) {
+              throw new Error("An invitation for this wallet is already active or pending.");
+            }
+            if (!/^G[A-Z2-7]{55}$/.test(invitee || "")) {
+              throw new Error("Enter a valid Stellar wallet address.");
+            }
+            method = "invite_member";
+            args = [id, state.wallet, invitee];
+            label = button.dataset.potAction === "replace-invitation" ? "Replacement invitation" : "Invitation";
+            break;
+          }
+          case "revoke-invitation":
+            method = "revoke_invitation";
+            args = [id, state.wallet, inviteeForButton];
+            label = "Invitation revocation";
+            break;
+          case "start-round":
+            method = "start_round";
+            args = [id, state.wallet];
+            label = "Round start";
+            break;
+          case "request-exit":
+            method = "request_exit";
+            args = [id, state.wallet];
+            label = "Exit request";
+            break;
+          case "approve-exit":
+            method = "approve_exit";
+            args = [id, state.wallet, inviteeForButton];
+            label = "Exit approval";
+            break;
+          case "start-election":
+            method = "start_election";
+            args = [id, state.wallet];
+            label = "Curator election";
+            break;
+          case "vote-curator":
+            method = "vote_curator";
+            args = [id, field("election-id"), state.wallet, field("candidate")];
+            label = "Curator vote";
+            break;
+          case "propose-failure":
+            method = "propose_failure";
+            args = [id, state.wallet];
+            label = "Failure review proposal";
+            break;
+          case "confirm-failure":
+            method = "confirm_failure";
+            args = [id, field("review-id"), state.wallet];
+            label = "Failure review confirmation";
+            break;
+          case "claim-refund":
+            method = "claim_refund";
+            args = [id, state.wallet];
+            label = "Refund claim";
+            break;
+          case "contribute": {
+            const detailResponse = await fetch(`/api/pots/${encodeURIComponent(id)}`, { credentials:"include" });
+            if (!detailResponse.ok) {
+              const payload = await detailResponse.json().catch(() => ({}));
+              throw new Error(payload.error || "Couldn't load the fixed contribution amount.");
+            }
+            const detail = await detailResponse.json();
+            if (detail?.onChain?.pot_id !== id ||
+                !Array.isArray(detail.onChain.members) ||
+                !detail.onChain.members.includes(state.wallet) ||
+                potLifecycleName(detail.onChain.lifecycle) !== "Round active") {
+              throw new Error("This Pot is no longer accepting your contribution.");
+            }
+            if (detail.memberContributionStatus !== false) {
+              throw new Error(detail.memberContributionStatus === true
+                ? "Your contribution for this round is already confirmed."
+                : detail.memberContributionError || "Your contribution status could not be verified. No transaction was prepared.");
+            }
+            const transactionResponse = await fetch(
+              `/api/transactions?potId=${encodeURIComponent(id)}&limit=100`,
+              { credentials:"include" }
+            );
+            const transactionPayload = await transactionResponse.json().catch(() => ({}));
+            if (!transactionResponse.ok) {
+              throw new Error(transactionPayload.error || "Transaction status is unavailable. Do not retry until it can be checked.");
+            }
+            if ((transactionPayload.transactions || []).some(transaction =>
+              transaction.method === "contribute" && transactionMayHaveBeenBroadcast(transaction))) {
+              throw new Error("A contribution transaction is already pending. Check its status before continuing.");
+            }
+            const fixed = detail?.pot?.fixedContribution || detail?.pot?.fixed_contribution;
+            if (!fixed) throw new Error("The fixed contribution amount is not available.");
+            if (button.dataset.contributionReviewed !== "true") {
+              const review = document.querySelector("#contributionReview");
+              if (!review) throw new Error("The contribution review is unavailable.");
+              review.hidden = false;
+              review.querySelector("[data-confirm-contribution]").focus();
+              return;
+            }
+            delete button.dataset.contributionReviewed;
+            const contributionId = Math.floor(Math.random() * 2147483647) + 1;
+            method = "contribute";
+            args = [id, state.wallet, String(fixed), contributionId];
+            label = "Contribution";
+            break;
+          }
+          case "payout":
+            method = "execute_payout";
+            args = [id];
+            label = "Payout";
+            break;
+          default:
+            throw new Error("Unknown pot operation.");
+        }
+        if (args.some(value => value === undefined || value === "")) {
+          throw new Error("Complete the required wallet address or identifier field.");
+        }
+        const submitted = await prepareSignAndSubmit(method, args, id);
+        showTransactionResult(label, submitted);
+        const status = String(submitted.status || "").toUpperCase();
+        if (status === "SUCCESS" || status === "FAILED") {
+          const secondaryPanel = button.closest("[data-secondary-panel]")?.dataset.secondaryPanel;
+          await renderPot(id);
+          if (secondaryPanel) {
+            const refreshedPanel = document.querySelector(`[data-secondary-panel="${secondaryPanel}"]`);
+            if (refreshedPanel) refreshedPanel.hidden = false;
+          }
+          return;
+        }
+        keepLocked = true;
+        button.textContent = "Check transaction status";
+        const historyLink = document.createElement("a");
+        historyLink.href = "/transactions";
+        historyLink.dataset.link = "/transactions";
+        historyLink.textContent = " View transaction history";
+        button.insertAdjacentElement("afterend", historyLink);
+      } catch (error) {
+        toast(error.message || "Couldn't prepare the transaction.");
+      } finally {
+        if (!keepLocked && button.isConnected) {
+          button.disabled = false;
+          button.textContent = originalLabel;
+          delete button.dataset.submitting;
+          const confirmButton = document.querySelector("[data-confirm-contribution]");
+          if (confirmButton) {
+            confirmButton.disabled = false;
+            confirmButton.textContent = "Confirm & sign";
+          }
+        }
+      }
+    };
+  });
+  const contributeButton = document.querySelector('[data-pot-action="contribute"]');
+  const confirmContribution = document.querySelector("[data-confirm-contribution]");
+  const cancelContribution = document.querySelector("[data-cancel-contribution]");
+  if (contributeButton && confirmContribution) {
+    confirmContribution.onclick = () => {
+      if (confirmContribution.disabled) return;
+      confirmContribution.disabled = true;
+      confirmContribution.textContent = "Preparing transaction…";
+      contributeButton.dataset.contributionReviewed = "true";
+      contributeButton.click();
+    };
+  }
+  if (cancelContribution) {
+    cancelContribution.onclick = () => {
+      const review = document.querySelector("#contributionReview");
+      if (review) review.hidden = true;
+      contributeButton?.focus();
+    };
+  }
+}
+
+function bindPotSecondaryActions() {
+  const menu = document.querySelector(".pot-overflow");
+  if (menu) {
+    menu.addEventListener("keydown", event => {
+      if (event.key !== "Escape") return;
+      menu.open = false;
+      menu.querySelector("summary")?.focus();
+    });
+    menu.closest("main")?.addEventListener("click", event => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+  }
+  document.querySelectorAll("[data-open-secondary]").forEach(button => {
+    button.onclick = () => {
+      const panel = document.querySelector(`[data-secondary-panel="${button.dataset.openSecondary}"]`);
+      if (!panel) return;
+      panel.hidden = false;
+      if (menu) menu.open = false;
+      panel.scrollIntoView({ block:"nearest" });
+      panel.querySelector("button, input")?.focus({ preventScroll:true });
+    };
+  });
+  document.querySelectorAll("[data-close-secondary]").forEach(button => {
+    button.onclick = () => {
+      const panel = button.closest("[data-secondary-panel]");
+      if (panel) panel.hidden = true;
+      menu?.querySelector("summary")?.focus();
+    };
+  });
+}
+
+async function renderPot(id) {
+  if (!state.wallet) {
+    renderShell(`<main class="page"><div class="shell"><div class="wallet-state"><h2>Connect your wallet</h2><p>Authenticate with a Stellar Testnet wallet to view this pot and its contract state.</p><button class="btn btn-primary" data-action="connect">Connect Wallet</button></div></div></main>`);
+    return;
+  }
+  let metadata = null;
+  let onChain = null;
+  let potActivityState = null;
+  let memberContributionStatus = null;
+  let memberContributionError = null;
+  let recentActivity = [];
+  let loadError = null;
+  try {
+    const response = await fetch(`/api/pots/${encodeURIComponent(id)}`, { credentials:"include" });
+    const payload = await response.json().catch(() => ({}));
+    metadata = payload.pot || null;
+    loadError = payload.error || null;
+    if (!response.ok) {
+      const error = new Error(payload.error || "Couldn't load this pot.");
+      throw error;
+    }
+    onChain = payload.onChain;
+    potActivityState = payload.potActivityState || null;
+    memberContributionStatus = payload.memberContributionStatus ?? null;
+    memberContributionError = payload.memberContributionError || null;
+    recentActivity = Array.isArray(payload.recentActivity) ? payload.recentActivity : [];
+  } catch (error) {
+    loadError = error.message || "Couldn't load this pot.";
+  }
+  let transactionStateAvailable = false;
+  const pendingMethods = new Set();
+  let transactionStateError = "Transaction status is unavailable. No Pot actions can be safely submitted right now.";
+  try {
+    const response = await fetch(`/api/transactions?potId=${encodeURIComponent(id)}&limit=100`, { credentials:"include" });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || "Couldn't load transaction status.");
+    transactionStateAvailable = true;
+    for (const transaction of payload.transactions || []) {
+      if (transactionMayHaveBeenBroadcast(transaction)) pendingMethods.add(transaction.method);
+    }
+  } catch (error) {
+    transactionStateError = error.message || transactionStateError;
+  }
+  const name = metadata?.name || "Pot";
+  const hasContractState = onChain?.pot_id === id;
+  const rawContribution = onChain?.fixed_contribution;
+  const contribution = rawContribution == null ? "Not observed" : formatXlm(rawContribution);
+  const members = hasContractState && Array.isArray(onChain.members) ? onChain.members : [];
+  const targetCount = hasContractState ? Number(onChain.target_count) : null;
+  const activeCount = Number(onChain?.active_count ?? members.length);
+  const lifecycle = hasContractState ? potLifecycleName(onChain.lifecycle) : "";
+  const payoutDoneCount = Number(onChain?.payout_done_count || 0);
+  const round = Number(onChain?.round || 0);
+  const isMember = members.includes(state.wallet);
+  const isManager = [onChain?.creator, onChain?.curator].includes(state.wallet);
+  const electionOpen = onChain?.election_open === true;
+  const failureReviewOpen = onChain?.failure_review_open === true;
+  const clearForAction = !electionOpen && !failureReviewOpen;
+  const membershipOpen = lifecycle === "Awaiting members" || lifecycle === "Ready to start";
+  const activityAvailable = potActivityState?.available === true;
+  const invitations = Array.isArray(potActivityState?.invitations) ? potActivityState.invitations : [];
+  const exitRequests = Array.isArray(potActivityState?.exitRequests) ? potActivityState.exitRequests : [];
+  const invitationStatuses = new Map(invitations.map(item => [item.address, item.status]));
+  const ownExitRequest = exitRequests.find(item => item.address === state.wallet);
+  const managerExitRequests = exitRequests.filter(item => item.status === "Requested");
+  const activeInvitationCount = invitations.filter(item =>
+    item.status === "Invited" || item.status === "Invitation pending").length;
+  const inviteCapacityAvailable = targetCount != null && activeCount + activeInvitationCount < targetCount;
+  const actionStateAvailable = transactionStateAvailable;
+  const contributionFrequency = metadata?.contributionFrequency || metadata?.contribution_frequency || null;
+  const hasContributionSchedule = window.GTpotPotUtils.isContributionFrequency(contributionFrequency);
+  const frequencyLabel = hasContributionSchedule
+    ? window.GTpotPotUtils.CONTRIBUTION_FREQUENCIES[contributionFrequency]
+    : null;
+  const scheduleAnchorRound = Number(metadata?.scheduleAnchorRound || metadata?.schedule_anchor_round || 0);
+  const scheduleAnchorAt = metadata?.scheduleAnchorAt || metadata?.schedule_anchor_at || null;
+  const nextScheduleAt = hasContractState && scheduleAnchorRound === round
+    ? window.GTpotPotUtils.nextScheduleDate(scheduleAnchorAt, contributionFrequency)
+    : null;
+  const membershipProgress = hasContractState
+    ? window.GTpotPotUtils.membershipProgress(activeCount, targetCount)
+    : null;
+  const funding = hasContractState
+    ? window.GTpotPotUtils.fundingProgress(
+      onChain.contribution_count,
+      onChain.fixed_contribution,
+      targetCount
+    )
+    : null;
+  const actionButton = (action, label, method, attributes = "", style = "outline") => {
+    const pending = pendingMethods.has(method);
+    return `<button class="btn btn-${style}" data-pot-action="${action}" ${attributes} type="button"${pending ? ' disabled aria-busy="true"' : ""}>${esc(pending ? `${label} — pending confirmation` : label)}</button>`;
+  };
+  const canStartRound = actionStateAvailable && isManager && clearForAction &&
+    (lifecycle === "Ready to start" || lifecycle === "Round completed");
+  const canContribute = actionStateAvailable && isMember && clearForAction && lifecycle === "Round active";
+  const canExecutePayout = actionStateAvailable && lifecycle === "Ready for payout" && onChain?.round_funded === true;
+  const canManageInvitations = actionStateAvailable && isManager && clearForAction && membershipOpen && activityAvailable;
+  const canRequestExit = actionStateAvailable && activityAvailable && isMember && clearForAction &&
+    (payoutDoneCount === 0 || lifecycle === "Completed") &&
+    !["Requested", "Exit request pending"].includes(ownExitRequest?.status);
+  const canApproveExit = actionStateAvailable && activityAvailable && isManager && clearForAction && managerExitRequests.length > 0;
+  const canStartElection = actionStateAvailable && isMember && !failureReviewOpen && !electionOpen;
+  const canVoteCurator = actionStateAvailable && isMember && electionOpen && Number(onChain?.election_id) > 0;
+  const hasHeldBalance = /^\d+$/.test(String(onChain?.held ?? "")) &&
+    BigInt(String(onChain.held)) > 0n;
+  const canProposeFailure = actionStateAvailable && isMember && !electionOpen && !failureReviewOpen &&
+    payoutDoneCount === 0 && hasHeldBalance;
+  const canConfirmFailure = actionStateAvailable && isMember && failureReviewOpen;
+  const canClaimRefund = actionStateAvailable && isMember && hasHeldBalance &&
+    (lifecycle === "Refund in progress" || lifecycle === "Burn refund in progress");
+  const memberList = members.length
+    ? `<ol>${members.map(member => `<li><code>${esc(member)}</code></li>`).join("")}</ol>`
+    : `<p>On-chain member order is not available.</p>`;
+  const metadataCard = metadata && !hasContractState
+    ? `<article class="notice"><strong>Saved application metadata — not verified on-chain</strong><p>Name: ${esc(metadata.name || "Not set")}</p><p>Contribution: ${esc(formatXlm(metadata.fixedContribution ?? metadata.fixed_contribution ?? "Not set"))}</p><p>Configured members: ${esc(metadata.targetCount ?? metadata.target_count ?? "Not set")}</p></article>`
+    : "";
+  const roundActions = [
+    canStartRound ? actionButton("start-round", "Start next round", "start_round", "", "primary") : "",
+    canContribute && pendingMethods.has("contribute")
+      ? actionButton("contribute", "Contribute", "contribute", "", "primary")
+      : canContribute && memberContributionStatus === false
+        ? actionButton("contribute", "Contribute", "contribute", "", "primary")
+        : "",
+    canExecutePayout ? actionButton("payout", "Execute payout", "execute_payout") : ""
+  ].filter(Boolean);
+  const contributionState = canContribute
+    ? pendingMethods.has("contribute")
+      ? `<p class="pot-card-meta" role="status">Contribution confirmation is pending. Do not submit another contribution.</p>`
+      : memberContributionStatus === true
+        ? `<p class="pot-card-meta" role="status">Your contribution for Round ${round} is confirmed.</p>`
+        : memberContributionStatus === false
+          ? `<p class="pot-card-meta">Your fixed contribution is due for Round ${round}.</p>`
+          : `<p class="pot-card-meta" role="status">${esc(memberContributionError || "Contribution status could not be verified. No contribution action is available.")}</p>`
+    : "";
+  const contributionReview = canContribute && memberContributionStatus === false && !pendingMethods.has("contribute")
+    ? `<div class="contribution-review" id="contributionReview" hidden><h3>Review contribution</h3><p>Round ${round}: <strong>${esc(contribution)}</strong> fixed contribution.</p><p class="pot-card-meta">The contract must confirm this payment before progress updates.</p><button class="btn btn-primary" type="button" data-confirm-contribution>Confirm &amp; sign</button> <button class="btn btn-outline" type="button" data-cancel-contribution>Cancel</button></div>`
+    : "";
+  const invitationRows = invitations.map(invitation => {
+    const encodedInvitee = esc(invitation.address);
+    const inviteLink = `${location.origin}/pots/join?potId=${encodeURIComponent(id)}&invitee=${encodeURIComponent(invitation.address)}`;
+    let controls = "";
+    if (invitation.status === "Invited") {
+      controls = `${actionButton("revoke-invitation", "Revoke", "revoke_invitation", `data-invitee="${encodedInvitee}"`)} <button class="btn btn-outline" type="button" data-action="copy" data-copy="${esc(inviteLink)}">Copy invitation link</button>`;
+    } else if (invitation.status === "Revoked" && inviteCapacityAvailable) {
+      controls = actionButton("replace-invitation", "Replace invitation", "invite_member", `data-invitee="${encodedInvitee}"`);
+    }
+    return `<li><code>${encodedInvitee}</code> — ${esc(invitation.status)} ${controls}</li>`;
+  }).join("");
+  const invitationControl = canManageInvitations
+    ? `<div class="field"><label for="inviteeAddress">Member wallet address</label><input id="inviteeAddress" data-pot-input="invitee" autocomplete="off" placeholder="G…"></div><button class="btn btn-primary" data-pot-action="invite-member" data-new-invitation type="button" disabled>Invite member</button>${inviteCapacityAvailable ? "" : `<p class="pot-card-meta">The configured member capacity is already reserved by joined members and active invitations.</p>`}<p class="pot-card-meta">Invitation status is derived from confirmed application transactions; contract eligibility is checked again when the wallet joins.</p>${invitations.length ? `<h4>Invitation activity</h4><ul>${invitationRows}</ul>` : `<p>No application-recorded invitations.</p>`}`
+    : isManager && membershipOpen && !activityAvailable
+      ? `<div class="notice error"><strong>Invitation state unavailable</strong><p>${esc(potActivityState?.error || "Do not send a duplicate invitation until transaction history is available.")}</p></div>`
+      : "";
+  const exitRequestMarkup = ownExitRequest
+    ? `<p class="pot-card-meta">Your exit request: ${esc(ownExitRequest.status)}.</p>`
+    : "";
+  const exitApprovalMarkup = canApproveExit
+    ? `<h4>Pending exit requests</h4><ul>${managerExitRequests.map(request =>
+      `<li><code>${esc(request.address)}</code> ${actionButton("approve-exit", "Approve exit", "approve_exit", `data-invitee="${esc(request.address)}"`)}</li>`
+    ).join("")}</ul>`
+    : "";
+  const membershipPanelContent = [
+    canManageInvitations || (isManager && membershipOpen && !activityAvailable) ? invitationControl : "",
+    canRequestExit ? actionButton("request-exit", "Request my exit", "request_exit") : "",
+    exitRequestMarkup,
+    exitApprovalMarkup
+  ].filter(Boolean).join("");
+  const hasMembershipPanel = canManageInvitations ||
+    (isManager && membershipOpen && !activityAvailable) ||
+    canRequestExit || ownExitRequest || canApproveExit;
+  const membershipActions = hasMembershipPanel
+    ? [`<section class="form-card pot-secondary-panel" data-secondary-panel="membership" hidden><div class="pot-secondary-heading"><h3>Invitations and membership</h3><button class="btn btn-outline" type="button" data-close-secondary>Close</button></div>${membershipPanelContent}</section>`]
+    : [];
+  const curatorActions = [
+    canStartElection ? actionButton("start-election", "Start curator election", "start_election", "", "primary") : "",
+    canVoteCurator ? `<div class="field" style="margin-top:18px"><label for="electionId">Election ID</label><input id="electionId" data-pot-input="election-id" value="${esc(onChain.election_id)}" readonly></div><div class="field"><label for="candidateAddress">Candidate wallet address</label><input id="candidateAddress" data-pot-input="candidate" autocomplete="off" placeholder="G…"></div>${actionButton("vote-curator", "Vote for curator", "vote_curator")}` : ""
+  ].filter(Boolean);
+  const failureActions = [
+    canProposeFailure ? actionButton("propose-failure", "Propose failure review", "propose_failure") : "",
+    canConfirmFailure ? `<div class="field" style="margin-top:18px"><label for="failureReviewId">Failure review ID</label><input id="failureReviewId" data-pot-input="review-id" value="${esc(onChain.failure_review_id)}" readonly></div>${actionButton("confirm-failure", "Confirm failure review", "confirm_failure")}` : "",
+    canClaimRefund ? actionButton("claim-refund", "Claim available refund", "claim_refund") : ""
+  ].filter(Boolean);
+  const actionSections = [
+    roundActions.length || contributionState
+      ? `<section class="form-card"><h3>Next action</h3>${contributionState}${roundActions.join(" ")}${contributionReview}</section>`
+      : "",
+    membershipActions,
+    curatorActions.length
+      ? `<section class="form-card pot-secondary-panel" data-secondary-panel="curator" hidden><div class="pot-secondary-heading"><h3>Curator controls</h3><button class="btn btn-outline" type="button" data-close-secondary>Close</button></div><p class="pot-card-meta">Curator elections and approvals remain subject to the contract's rules.</p>${curatorActions.join(" ")}</section>`
+      : "",
+    failureActions.length
+      ? `<section class="form-card pot-secondary-panel" data-secondary-panel="failure" hidden><div class="pot-secondary-heading"><h3>Failure review and refunds</h3><button class="btn btn-outline" type="button" data-close-secondary>Close</button></div><p class="pot-card-meta">Only use these actions when the contract indicates the matching review or refund is available.</p>${failureActions.join(" ")}</section>`
+      : ""
+  ].flat().filter(Boolean);
+  const secondaryMenuItems = [
+    hasMembershipPanel
+      ? `<button type="button" role="menuitem" data-open-secondary="membership">${canManageInvitations || (isManager && membershipOpen) ? "Manage invitations and membership" : "Membership and exits"}</button>`
+      : "",
+    curatorActions.length ? `<button type="button" role="menuitem" data-open-secondary="curator">Curator election</button>` : "",
+    failureActions.length ? `<button type="button" role="menuitem" data-open-secondary="failure">Failure review and refunds</button>` : ""
+  ].filter(Boolean);
+  const overflowMenu = secondaryMenuItems.length
+    ? `<details class="pot-overflow"><summary aria-label="More Pot actions" title="More Pot actions">•••</summary><div class="pot-overflow-menu" role="menu">${secondaryMenuItems.join("")}</div></details>`
+    : "";
+  const actionsMarkup = !hasContractState
+    ? `<div class="notice" style="margin-top:24px"><strong>No pot actions are available</strong><p>There is no verified on-chain Pot state for this ID. Review <a href="/transactions" data-link="/transactions">transaction history</a>; do not submit another operation against this metadata record.</p></div>`
+    : !actionStateAvailable
+      ? `<div class="notice error" style="margin-top:24px"><strong>Pot actions unavailable</strong><p>${esc(transactionStateError)}</p></div>`
+      : actionSections.length
+        ? `<div class="pot-control-grid" style="margin-top:24px">${actionSections.join("")}</div>`
+        : `<div class="notice" style="margin-top:24px"><strong>No actions are currently available to this wallet.</strong></div>`;
+  const potLink = `${location.origin}/pots/join?potId=${encodeURIComponent(id)}`;
+  const memberLabel = `<span>Members</span>`;
+  const fundingLabel = `<span class="pot-label-with-info"><span>Funding round</span>${infoHint("fundingRoundInfo", "funding progress", "Progress reflects contributions confirmed by the contract for the current round.")}</span>`;
+  const memberProgressMarkup = membershipProgress
+    ? `<div class="pot-progress-block"><div class="pot-progress-label">${memberLabel}<strong>${membershipProgress.current} of ${membershipProgress.total} joined</strong></div><div class="progress" role="progressbar" aria-label="Members" aria-valuemin="0" aria-valuemax="${membershipProgress.total}" aria-valuenow="${membershipProgress.current}"><span style="width:${membershipProgress.percent}%"></span></div></div>`
+    : `<div class="pot-progress-block"><strong>Members</strong><p class="pot-card-meta">Progress unavailable until contract state is verified.</p></div>`;
+  const fundingMarkup = funding
+    ? `<div class="pot-progress-block"><div class="pot-progress-label">${fundingLabel}<strong>${esc(formatXlm(funding.contributed))} of ${esc(formatXlm(funding.target))}</strong></div><div class="progress" role="progressbar" aria-label="Funding round" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${funding.percent}"><span style="width:${funding.percent}%"></span></div><p class="pot-card-meta">${esc(formatXlm(funding.remaining))} remaining</p></div>`
+    : `<div class="pot-progress-block"><div class="pot-progress-label">${fundingLabel}</div><p class="pot-card-meta">Progress unavailable until contract state is verified.</p></div>`;
+  const nextScheduleLabel = nextScheduleAt
+    ? new Date(nextScheduleAt).toLocaleDateString(undefined, { year:"numeric", month:"short", day:"numeric" })
+    : "Not available yet";
+  const scheduleMarkup = hasContributionSchedule
+    ? `<div class="pot-schedule"><span>Contribution frequency</span><strong>${esc(frequencyLabel)}</strong><span>Current cycle</span><strong>${round > 0 ? `Round ${esc(round)}` : "Not started"}</strong><span>Next cycle target date</span><strong>${esc(nextScheduleLabel)}</strong><p>Displayed group schedule only; contribution timing is not enforced by the contract.</p></div>`
+    : "";
+  const recentActivityMarkup = recentActivity.length
+    ? `<ul class="pot-recent-activity">${recentActivity.map(activity => {
+      const methodName = String(activity.method || "Pot activity").replace(/_/g, " ");
+      const confirmedAt = activity.confirmedAt && Number.isFinite(new Date(activity.confirmedAt).getTime())
+        ? new Date(activity.confirmedAt).toLocaleString()
+        : "Date unavailable";
+      return `<li><span>${esc(methodName)}</span><time>${esc(confirmedAt)}</time></li>`;
+    }).join("")}</ul>`
+    : `<p class="pot-card-meta">No recent confirmed app activity is recorded.</p>`;
+  const potInformation = `<section class="pot-information"><h2>Pot information</h2><dl><dt>Fixed contribution</dt><dd>${esc(contribution)}</dd><dt>Status</dt><dd>${esc(lifecycle || displayChainValue(null))}</dd><dt>Current round</dt><dd>${round > 0 ? esc(round) : "Not started"}</dd><dt>Configured members</dt><dd>${targetCount == null ? "Not observed" : esc(targetCount)}</dd><dt>Round contributions</dt><dd>${esc(displayChainValue(hasContractState ? onChain.contribution_count : null))}</dd><dt>Round funded</dt><dd>${!hasContractState || onChain.round_funded == null ? "Not observed" : onChain.round_funded ? "Yes" : "No"}</dd><dt>Held in Pot</dt><dd>${hasContractState && onChain.held != null ? esc(formatXlm(onChain.held)) : "Not observed"}</dd><dt>Curator</dt><dd>${esc(displayChainValue(hasContractState ? onChain.curator : null))}</dd></dl><a href="/transactions" data-link="/transactions">View transaction history</a></section>`;
+  renderShell(`<main class="page"><div class="shell">
+    <div class="page-heading pot-page-heading">
+      <div><span class="prototype-label">Stellar Testnet</span><h1>${esc(name)}</h1><p>Pot ID <code>${esc(id)}</code></p></div>
+      <div class="pot-heading-actions">${overflowMenu}<a class="btn btn-outline" href="/pots" data-link="/pots">Back to My Pots</a><button class="btn btn-outline" type="button" data-action="copy" data-copy="${esc(potLink)}">Copy pot link</button></div>
+    </div>
+    ${loadError ? `<div class="notice error"><p>${esc(loadError)}</p></div>` : ""}
+    ${metadataCard}
+    <section class="pot-overview" aria-label="${hasContributionSchedule ? "Pot progress and schedule" : "Pot progress"}">
+      ${memberProgressMarkup}
+      ${fundingMarkup}
+      ${scheduleMarkup}
+    </section>
+    ${actionsMarkup}
+    <div class="pot-grid pot-details-grid">
+      <article class="pot-card"><div class="pot-card-title-row"><h2>Members and payout order</h2>${infoHint("payoutOrderInfo", "members and payout order", "The creator gets paid first, then members in the order they joined. The smart contract sets each recipient and payout amount.")}</div>${memberList}</article>
+      <article class="pot-card"><h2>Recent activity</h2>${recentActivityMarkup}<a href="/transactions" data-link="/transactions">View transaction history</a></article>
+    </div>
+    ${potInformation}
+  </div></main>`);
+  if (hasContractState && transactionStateAvailable) {
+    bindPotActions(id, invitationStatuses);
+    bindPotSecondaryActions();
+    const inviteInput = document.querySelector('[data-pot-input="invitee"]');
+    const inviteButton = document.querySelector('[data-new-invitation]');
+    if (inviteInput && inviteButton) {
+      const updateInviteButton = () => {
+        const invitee = inviteInput.value.trim();
+        const status = invitationStatuses.get(invitee);
+        inviteButton.disabled = !inviteCapacityAvailable ||
+          !/^G[A-Z2-7]{55}$/.test(invitee) ||
+          ["Invited", "Invitation pending", "Revocation pending"].includes(status) ||
+          pendingMethods.has("invite_member");
+      };
+      inviteInput.addEventListener("input", updateInviteButton);
+      updateInviteButton();
+    }
+  }
+}
+
+async function renderTransactionHistory() {
+  if (!state.wallet) {
+    renderShell(`<main class="page"><div class="shell"><div class="wallet-state"><h2>Connect your wallet</h2><p>Authenticate to view transactions for your account.</p><button class="btn btn-primary" data-action="connect">Connect Wallet</button></div></div></main>`);
+    return;
+  }
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>Transaction history</h1><p>Transactions associated with your authenticated wallet.</p></div></div><span class="prototype-label">Stellar Testnet</span><div id="transactionHistory" class="history-list"><p>Loading transaction history…</p></div></div></main>`);
+  const container = document.querySelector("#transactionHistory");
+  try {
+    const response = await fetch("/api/transactions", { credentials:"include" });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || "Couldn't load transaction history.");
+    }
+    const payload = await response.json();
+    const transactions = payload.transactions || [];
+    container.innerHTML = transactions.length ? transactions.map(transaction => {
+      const timestamp = transaction.createdAt ? new Date(transaction.createdAt).toLocaleString() : "Time unavailable";
+      const terminal = ["SUCCESS","FAILED"].includes(String(transaction.status || "").toUpperCase());
+      const checkButton = terminal ? "" : `<button class="btn btn-outline" type="button" data-check-transaction="${esc(transaction.id)}">Check status</button>`;
+      return `<article class="notice history-item"><div><strong>${esc(String(transaction.method || "").replace(/_/g, " "))}</strong><p>${esc(transaction.status)} · ${esc(timestamp)}</p>${transaction.potId ? `<p>Pot ${esc(transaction.potId)}</p>` : ""}${transaction.hash ? `<code>${esc(transaction.hash)}</code>` : ""}<p>${checkButton}</p></div></article>`;
+    }).join("") : `<div class="notice"><strong>No transactions recorded</strong><p>Prepared, submitted and confirmed pot operations will appear here.</p></div>`;
+    container.querySelectorAll("[data-check-transaction]").forEach(button => {
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const statusResponse = await fetch(`/api/contracts/transactions/${encodeURIComponent(button.dataset.checkTransaction)}`, {
+            credentials:"include"
+          });
+          const result = await statusResponse.json().catch(() => ({}));
+          if (!statusResponse.ok) {
+            toast(result.error || "The transaction outcome is unresolved. Do not sign again.");
+            button.disabled = false;
+            return;
+          }
+          showTransactionResult("Transaction", result);
+          await renderTransactionHistory();
+        } catch (error) {
+          button.disabled = false;
+          toast(`Confirmation check failed: ${error.message}. Do not sign again.`);
+        }
+      };
+    });
+  } catch (error) {
+    container.innerHTML = `<div class="notice error"><strong>Transaction history unavailable</strong><p>${esc(error.message || "Couldn't load transaction history.")}</p></div>`;
+  }
+}
+
+async function renderNotifications() {
+  if (!state.wallet) {
+    renderShell(`<main class="page"><div class="shell"><div class="wallet-state"><h2>Connect your wallet</h2><p>Authenticate to view notifications for your account.</p><button class="btn btn-primary" data-action="connect">Connect Wallet</button></div></div></main>`);
+    return;
+  }
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>Notifications</h1><p>In-app updates associated with your wallet.</p></div></div><div id="notificationList" class="history-list"><p>Loading notifications…</p></div></div></main>`);
+  const container = document.querySelector("#notificationList");
+  try {
+    const response = await fetch("/api/notifications", { credentials:"include" });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || "Couldn't load notifications.");
+    }
+    const payload = await response.json();
+    const notifications = payload.notifications || [];
+    container.innerHTML = notifications.length ? notifications.map(notification => {
+      const read = Boolean(notification.read);
+      const timestamp = notification.created_at || notification.createdAt;
+      return `<article class="notice history-item"><div><strong>${esc(notification.title)}</strong><p>${esc(notification.body)}</p>${timestamp ? `<small>${esc(new Date(timestamp).toLocaleString())}</small>` : ""}</div>${read ? `<span>Read</span>` : `<button class="btn btn-outline" type="button" data-notification-read="${esc(notification.id)}">Mark as read</button>`}</article>`;
+    }).join("") : `<div class="notice"><strong>No notifications</strong><p>New in-app updates will appear here.</p></div>`;
+    container.querySelectorAll("[data-notification-read]").forEach(button => {
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const readResponse = await fetch("/api/notifications/read", {
+            method:"POST",
+            credentials:"include",
+            headers:{ "Content-Type":"application/json" },
+            body:JSON.stringify({ id:button.dataset.notificationRead })
+          });
+          if (!readResponse.ok) {
+            const result = await readResponse.json().catch(() => ({}));
+            throw new Error(result.error || "Couldn't update the notification.");
+          }
+          await renderNotifications();
+        } catch (error) {
+          button.disabled = false;
+          toast(error.message || "Couldn't update the notification.");
+        }
+      };
+    });
+  } catch (error) {
+    container.innerHTML = `<div class="notice error"><strong>Notifications unavailable</strong><p>${esc(error.message || "Couldn't load notifications.")}</p></div>`;
+  }
 }
 
 function renderLearn() {
-  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>Learn GTpot</h1><p>Understand group savings, contributions and Stellar Testnet.</p></div></div><div class="learn-grid"><nav class="learn-nav">
+  renderShell(`<main class="page"><div class="shell"><div class="page-heading"><div><h1>Learn.</h1><p>Understand group savings, contributions and Stellar Testnet.</p></div></div><div class="learn-grid"><nav class="learn-nav">
     <a href="#about" data-learn-nav>About</a><a href="#contributions" data-learn-nav>Contributions</a><a href="#payouts" data-learn-nav>Payouts</a><a href="#stellar" data-learn-nav>Stellar</a><a href="#varial-wallet" data-learn-nav>Varial Wallet</a><a href="#testnet" data-learn-nav>Testnet</a><a href="#support" data-learn-nav>Support</a>
   </nav><div>
     <section class="learn-section" id="about" data-learn-section><h2>About</h2><p>GTpot is a rotating savings platform for friends, families and communities, designed around fixed contributions and sequential payouts.</p></section>

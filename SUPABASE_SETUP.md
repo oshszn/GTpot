@@ -47,6 +47,19 @@ CLI browser login requires the user's authorization. If linking requests a datab
 
 `supabase/config.jsonc` is generated for local configuration. The migrations directory contains the profile/session migration and the versioned legal-acceptance migration.
 
+## Application backend migration
+
+Apply `20261224000000_gtpot_application_backend.sql` for application Pot metadata,
+transaction tracking, notifications, notification preferences, indexer checkpoints
+and contract events. These tables are server-mediated and direct browser access is
+denied by RLS. Pot and financial state remain derived/application metadata; the
+Soroban contract remains authoritative.
+
+The local migration lint in this workspace could not connect to
+`127.0.0.1:54322` because the local Supabase/Postgres stack was not running.
+Run `supabase start` and `supabase db lint --local` before claiming applied
+migration verification.
+
 ## Verification
 
 - Project name/reference/region: observed in the shared Supabase dashboard.
@@ -63,7 +76,9 @@ CLI browser login requires the user's authorization. If linking requests a datab
 - Existing JSON storage contained 0 profiles and 0 sessions. It was backed up and migration completed with zero records.
 - Server-backed profile creation, duplicate prevention, session restoration and logout invalidation were verified with controlled SDK test keypairs.
 - Publishable-key access was denied by RLS for profile reads.
-- The linked project reports migrations `20261222000000` and `20261222140000` applied. The latter creates versioned Terms, Risk Disclosure and Privacy acceptance records; this audit did not inspect live acceptance rows.
+- The linked project reports migrations `20261222000000` and `20261222140000` applied. The latter stores versioned Terms, Risk Disclosure and Privacy records and records the join context; this audit did not inspect live acceptance rows.
+- The legal table is off-chain application evidence. It must distinguish affirmative Terms/Policy acceptance from Risk Disclosure presentation/acknowledgement and Privacy notice presentation.
+- Contract joining must use pinned, canonical document versions and a verifiable approval reference; Supabase must not calculate financial eligibility or replace the contract’s join authorization.
 
 ## Next phase
 

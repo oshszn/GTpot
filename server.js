@@ -6,6 +6,11 @@ require("dotenv").config({ path: path.join(__dirname, ".env.local") });
 const StellarSdk = require("@stellar/stellar-sdk");
 const store = require("./storage");
 const supabaseStore = require("./storage-supabase");
+const { getContractConfig } = require("./contract-config");
+const { SorobanAdapter } = require("./soroban-adapter");
+const { SorobanIndexer } = require("./soroban-indexer");
+const { NotificationService } = require("./notifications");
+const { uniquePotRecords, isContributionFrequency } = require("./pot-utils");
 
 const root = __dirname;
 const mime = {
@@ -13,6 +18,7 @@ const mime = {
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
   ".svg": "image/svg+xml",
   ".ttf": "font/ttf",
   ".woff2": "font/woff2",
@@ -80,6 +86,143 @@ function challengeTransactionBody(xdr) {
   return envelope.v1.tx.toXDR("base64");
 }
 
+function transactionBody(xdr, passphrase) {
+  const envelope = StellarSdk.TransactionBuilder.fromXDR(xdr, passphrase).toEnvelope();
+  return envelope.v1.tx.toXDR("base64");
+}
+
+function transactionHash(transaction) {
+  return Buffer.from(transaction.hash()).toString("hex");
+}
+
+function parseXlmToStroops(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const text = String(value).trim();
+  if (!/^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/.test(text)) return null;
+  const [wholeText, fractionText = ""] = text.split(".");
+  const stroops = (BigInt(wholeText) * 10_000_000n) +
+    BigInt(fractionText.padEnd(7, "0") || "0");
+  if (stroops > 9_223_372_036_854_775_807n) return null;
+  return stroops.toString();
+}
+
+function decodeContractCall(xdr, passphrase) {
+  if (typeof xdr !== "string" || !xdr) throw new Error("Prepared transaction XDR is missing.");
+  const transaction = StellarSdk.TransactionBuilder.fromXDR(xdr, passphrase);
+  const operation = transaction.operations.find(item => item.type === "invokeHostFunction");
+  const call = operation?.func?.invokeContract ||
+    operation?.body?.invokeHostFunctionOp?.hostFunction?.invokeContract;
+  if (!call) throw new Error("Prepared transaction does not contain a contract invocation.");
+  return {
+    method:call.functionName.toString(),
+    args:call.args.map(value => String(StellarSdk.scValToNative(value)))
+  };
+}
+
+function derivePotActivityState(transactions, onChain, potId, passphrase) {
+  const members = new Set(Array.isArray(onChain.members) ? onChain.members : []);
+  const latestByInvitee = new Map();
+  const latestExitRequestByMember = new Map();
+  const ordered = [...transactions].sort((left, right) =>
+    String(left.createdAt || left.created_at || "").localeCompare(
+      String(right.createdAt || right.created_at || "")));
+  for (const transaction of ordered) {
+    if (!["invite_member", "revoke_invitation", "request_exit", "approve_exit"].includes(transaction.method)) continue;
+    const status = String(transaction.status || "").toUpperCase();
+    if (status === "FAILED" || (status === "PREPARED" && !transaction.hash)) continue;
+    if (status !== "SUCCESS" && !["SUBMITTING", "SUBMITTED", "PENDING", "UNRESOLVED"].includes(status)) continue;
+    const call = decodeContractCall(transaction.xdr, passphrase);
+    if (call.method !== transaction.method || call.args[0] !== potId) {
+      throw new Error("Invitation transaction details could not be verified.");
+    }
+    const invitationAction = ["invite_member", "revoke_invitation"].includes(transaction.method);
+    const member = invitationAction
+      ? call.args[2]
+      : transaction.method === "request_exit" ? call.args[1] : call.args[2];
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(member)) {
+      throw new Error("Pot action transaction details could not be verified.");
+    }
+    if (!invitationAction) {
+      latestExitRequestByMember.set(member, {
+        address:member,
+        status:transaction.method === "request_exit"
+          ? status === "SUCCESS" ? "Requested" : "Exit request pending"
+          : status === "SUCCESS" ? "Approved" : "Exit approval pending",
+        updatedAt:transaction.updatedAt || transaction.updated_at || transaction.createdAt || null
+      });
+      continue;
+    }
+    if (members.has(member)) {
+      latestByInvitee.delete(member);
+      continue;
+    }
+    const confirmed = status === "SUCCESS";
+    const invitationStatus = transaction.method === "invite_member"
+      ? confirmed ? "Invited" : "Invitation pending"
+      : confirmed ? "Revoked" : "Revocation pending";
+    latestByInvitee.set(member, {
+      address:member,
+      status:invitationStatus,
+      updatedAt:transaction.updatedAt || transaction.updated_at || transaction.createdAt || null
+    });
+  }
+  return {
+    available:true,
+    source:"confirmed_application_transactions",
+    invitations:[...latestByInvitee.values()].sort((left, right) => left.address.localeCompare(right.address)),
+    exitRequests:[...latestExitRequestByMember.values()]
+      .filter(request => members.has(request.address) && request.status !== "Approved")
+      .sort((left, right) => left.address.localeCompare(right.address))
+  };
+}
+
+function isMissingPotStorage(error) {
+  return /HostError: Error\(Storage, MissingValue\)/.test(String(error?.message || error));
+}
+
+function lifecycleStatus(onChain) {
+  const lifecycle = typeof onChain?.lifecycle === "object"
+    ? onChain.lifecycle.name
+    : onChain?.lifecycle;
+  const numericStatusByLifecycle = {
+    1:"Awaiting members",
+    2:"Ready to start",
+    3:"Round active",
+    4:"Ready for payout",
+    5:"Round completed",
+    6:"Completed",
+    7:"Failure review",
+    8:"Refund in progress",
+    9:"Failed and refunded",
+    10:"Burn refund in progress",
+    11:"Burned"
+  };
+  const statusByLifecycle = {
+    AwaitingMembers:"Awaiting members",
+    Ready:"Ready to start",
+    Collecting:"Round active",
+    PayoutReady:"Ready for payout",
+    BetweenRounds:"Round completed",
+    Completed:"Completed",
+    FailureReview:"Failure review",
+    RefundInProgress:"Refund in progress",
+    FailedRefunded:"Failed and refunded",
+    BurnRefundInProgress:"Burn refund in progress",
+    Burned:"Burned"
+  };
+  return numericStatusByLifecycle[lifecycle] || statusByLifecycle[lifecycle] || "Awaiting members";
+}
+
+function transactionFailureReason(observed) {
+  const resultXdr = observed.resultXdr;
+  const resultUnion = typeof resultXdr?.result === "function" ? resultXdr.result() : null;
+  const resultSwitch = typeof resultUnion?.switch === "function" ? resultUnion.switch() : null;
+  const resultCode = typeof resultSwitch?.name === "string" ? resultSwitch.name : null;
+  return resultCode
+    ? `Stellar Testnet confirmed the transaction failed (${resultCode}).`
+    : "Stellar Testnet confirmed that the transaction failed.";
+}
+
 function pathIsWithin(rootPath, candidate) {
   const relative = path.relative(rootPath, candidate);
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
@@ -99,7 +242,7 @@ function resolvePublicFile(rootPath, requestPath) {
   if (!pathIsWithin(resolvedRoot, candidate)) return null;
 
   const relative = path.relative(resolvedRoot, candidate).split(path.sep).join("/");
-  const publicRootFiles = new Set(["index.html", "styles.css", "app.js", "wallet-kit.bundle.js"]);
+  const publicRootFiles = new Set(["index.html", "styles.css", "pot-utils.js", "app.js", "wallet-kit.bundle.js", "pot.md"]);
   const publicAsset = /^(assets|uploads)\//i.test(relative) && /\.(?:svg|ttf|woff2)$/i.test(relative);
   if (!publicRootFiles.has(relative) && !publicAsset) return null;
 
@@ -163,6 +306,7 @@ function createServer(options = {}) {
   );
   const serverKeypair = options.serverKeypair || loadServerKeypair(options.env || process.env, config.production);
   const challenges = options.challenges || new Map();
+  const adapterFactory = options.adapterFactory || (contractConfig => new SorobanAdapter(contractConfig));
   const baseSecurityHeaders = securityHeaders(config.production);
   const sessionMaxAge = 86400;
 
@@ -173,7 +317,8 @@ function createServer(options = {}) {
       "Content-Type": "application/json; charset=utf-8",
       ...headers
     });
-    res.end(JSON.stringify(value));
+    res.end(JSON.stringify(value, (_key, item) =>
+      typeof item === "bigint" ? item.toString() : item));
   }
 
   function requestError(statusCode, message) {
@@ -235,6 +380,10 @@ function createServer(options = {}) {
     const pathname = new URL(req.url, "http://localhost").pathname;
     if (pathname === "/api" || pathname.startsWith("/api/")) {
       res.setHeader("Cache-Control", "no-store");
+    }
+    if (pathname === "/api/health" && req.method === "GET") {
+      sendJson(res, 200, { status:"ok" });
+      return true;
     }
     if (req.method === "POST" && pathname.startsWith("/api/") &&
         !originIsAllowed(req, config.appOrigin)) {
@@ -349,6 +498,47 @@ function createServer(options = {}) {
     sendJson(res, 200, { authenticated:true, address, profile });
     return true;
   }
+  if (pathname === "/api/transactions" && req.method === "GET") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const url = new URL(req.url, "http://localhost");
+    const potId = url.searchParams.get("potId");
+    if (potId && !/^POT-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(potId)) {
+      sendJson(res, 400, { error:"Invalid Pot ID." });
+      return true;
+    }
+    const requestedLimit = Number(url.searchParams.get("limit") || 50);
+    const limit = Number.isInteger(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 50;
+    const transactions = await activeStore.listTransactions(address, potId, limit);
+    sendJson(res, 200, {
+      transactions:transactions.map(transaction => ({
+        id:transaction.id,
+        potId:transaction.potId || transaction.pot_id || null,
+        method:transaction.method,
+        status:transaction.status,
+        hash:transaction.hash || null,
+        createdAt:transaction.createdAt || transaction.created_at || null,
+        updatedAt:transaction.updatedAt || transaction.updated_at || null
+      }))
+    });
+    return true;
+  }
+  if (pathname === "/api/notifications" && req.method === "GET") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    sendJson(res, 200, { notifications: await activeStore.listNotifications(address) });
+    return true;
+  }
+  if (pathname === "/api/notifications/read" && req.method === "POST") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const body = await readJson(req);
+    if (typeof body.id !== "string") { sendJson(res, 400, { error:"Invalid notification ID" }); return true; }
+    const notification = await activeStore.markNotificationRead(address, body.id);
+    if (!notification) { sendJson(res, 404, { error:"Notification not found" }); return true; }
+    sendJson(res, 200, { notification });
+    return true;
+  }
   if (pathname === "/api/auth/logout" && req.method === "POST") {
     const token = getCookieValue(req, config.sessionCookieName, serverKeypair);
     if (token) await activeStore.deleteSession(token);
@@ -369,7 +559,7 @@ function createServer(options = {}) {
       return true;
     }
     const potId = typeof body.potId === "string" ? body.potId.trim() : "";
-    if (!potId || potId.length > 128 || /[\u0000-\u001f\u007f]/.test(potId)) {
+    if (!/^POT-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(potId)) {
       sendJson(res, 400, { error:"Invalid pot ID" });
       return true;
     }
@@ -382,6 +572,549 @@ function createServer(options = {}) {
       context: "join_pot"
     });
     sendJson(res, 200, { accepted:true, record });
+    return true;
+  }
+  if (pathname === "/api/contracts/config" && req.method === "GET") {
+    try {
+      const contractConfig = getContractConfig(options.env || process.env);
+      sendJson(res, 200, {
+        networkId: contractConfig.networkId,
+        rpcUrl: contractConfig.rpcUrl,
+        sac: contractConfig.sac,
+        contractId: contractConfig.contractId,
+        passphrase: contractConfig.passphrase
+      });
+    } catch (error) {
+      sendJson(res, 503, { error: error.message });
+    }
+    return true;
+  }
+  if (pathname === "/api/indexer/status" && req.method === "GET") {
+    try {
+      const contractConfig = getContractConfig(options.env || process.env);
+      const indexer = new SorobanIndexer({
+        rpcUrl: contractConfig.rpcUrl,
+        contractId: contractConfig.contractId,
+        store: activeStore
+      });
+      sendJson(res, 200, await indexer.getStatus());
+    } catch (error) {
+      sendJson(res, 503, { error:error.message });
+    }
+    return true;
+  }
+  if (pathname === "/api/pots" && req.method === "GET") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const pots = uniquePotRecords(await activeStore.listPots(address));
+    let adapter = null;
+    try {
+      const contractConfig = getContractConfig(options.env || process.env);
+      if (contractConfig.contractId) adapter = adapterFactory(contractConfig);
+    } catch (_) {
+      adapter = null;
+    }
+    const stateUnavailableMessage = adapter
+      ? "Live contract state could not be refreshed."
+      : "Contract connection is unavailable.";
+    const withChainState = await Promise.all(pots.map(async pot => {
+      if (!adapter) {
+        return { ...pot, onChainState:null, onChainStateError:stateUnavailableMessage };
+      }
+      try {
+        const onChain = await adapter.read("get_pot", [pot.potId], address);
+        if (onChain?.pot_id !== pot.potId) {
+          return {
+            ...pot,
+            onChainState:null,
+            onChainStateError:"The contract returned a different Pot ID."
+          };
+        }
+        return { ...pot, onChain:true, onChainState:onChain };
+      } catch (_) {
+        return { ...pot, onChainState:null, onChainStateError:stateUnavailableMessage };
+      }
+    }));
+    sendJson(res, 200, { pots:withChainState });
+    return true;
+  }
+  if (/^\/api\/pots\/[^/]+\/preview$/.test(pathname) && req.method === "GET") {
+    const potId = decodeURIComponent(pathname.split("/")[3]);
+    if (!/^POT-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(potId)) {
+      sendJson(res, 400, { error:"Invalid Pot ID." });
+      return true;
+    }
+    const metadata = await activeStore.getPot(potId);
+    if (!metadata || !StellarSdk.StrKey.isValidEd25519PublicKey(metadata.ownerAddress)) {
+      sendJson(res, 404, { error:"This Pot link could not be resolved. Connect a wallet or check the link." });
+      return true;
+    }
+    try {
+      const contractConfig = getContractConfig(options.env || process.env);
+      if (!contractConfig.contractId) {
+        sendJson(res, 503, { error:"Pot details are temporarily unavailable." });
+        return true;
+      }
+      const adapter = adapterFactory(contractConfig);
+      const onChain = await adapter.read("get_pot", [potId], metadata.ownerAddress);
+      if (!onChain || onChain.pot_id !== potId) {
+        sendJson(res, 502, { error:"The configured contract returned a different Pot ID." });
+        return true;
+      }
+      sendJson(res, 200, {
+        pot:{
+          potId,
+          name:onChain.name || metadata.name,
+          targetCount:onChain.target_count,
+          fixedContribution:onChain.fixed_contribution
+        },
+        onChain,
+        status:"Observed contract state"
+      });
+    } catch (error) {
+      if (isMissingPotStorage(error)) {
+        sendJson(res, 404, { error:`No on-chain Pot record exists for ${potId}.` });
+      } else {
+        sendJson(res, 503, { error:"Pot details are temporarily unavailable." });
+      }
+    }
+    return true;
+  }
+  if (/^\/api\/pots\/[^/]+$/.test(pathname) && req.method === "GET") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const potId = decodeURIComponent(pathname.split("/").pop());
+    const metadata = await activeStore.getPot(potId);
+    try {
+      const contractConfig = getContractConfig(options.env || process.env);
+      if (!contractConfig.contractId) {
+        sendJson(res, 200, { pot:metadata, onChain:null, status:"Contract not configured" });
+        return true;
+      }
+      const adapter = adapterFactory(contractConfig);
+      const onChain = await adapter.read("get_pot", [potId], address);
+      if (!onChain || onChain.pot_id !== potId) {
+        sendJson(res, 502, {
+          pot:metadata,
+          onChain:null,
+          status:"Contract response mismatch",
+          error:"The configured contract returned a different Pot ID."
+        });
+        return true;
+      }
+      if (metadata) {
+        await activeStore.upsertPot({
+          ...metadata,
+          name:onChain.name || metadata.name,
+          members:Array.isArray(onChain.members) ? onChain.members : metadata.members,
+          targetCount:onChain.target_count ?? metadata.targetCount,
+          fixedContribution:onChain.fixed_contribution ?? metadata.fixedContribution,
+          onChain:true,
+          status:lifecycleStatus(onChain)
+        });
+      }
+      let potActivityState = null;
+      let memberContributionStatus = null;
+      let memberContributionError = null;
+      if (Array.isArray(onChain.members) && onChain.members.includes(address) &&
+          Number.isInteger(Number(onChain.round)) && Number(onChain.round) > 0) {
+        try {
+          if (typeof adapter.hasMemberContributed !== "function") {
+            throw new Error("Member contribution lookup is unavailable.");
+          }
+          memberContributionStatus = await adapter.hasMemberContributed(
+            potId,
+            Number(onChain.round),
+            address
+          );
+        } catch (_) {
+          memberContributionError = "Could not verify your current-round contribution on the contract.";
+        }
+      }
+      let recentActivity = [];
+      if ([onChain.creator, onChain.curator].includes(address) ||
+          (Array.isArray(onChain.members) && onChain.members.includes(address))) {
+        try {
+          if (typeof activeStore.listPotTransactions !== "function") {
+            potActivityState = {
+              available:false,
+              error:"Pot action history is unavailable from the application transaction store."
+            };
+          } else {
+            const potTransactions = await activeStore.listPotTransactions(potId);
+            const activityState = derivePotActivityState(
+              potTransactions,
+              onChain,
+              potId,
+              contractConfig.passphrase
+            );
+            recentActivity = potTransactions
+              .filter(transaction => String(transaction.status || "").toUpperCase() === "SUCCESS")
+              .sort((left, right) =>
+                String(right.updatedAt || right.createdAt || "")
+                  .localeCompare(String(left.updatedAt || left.createdAt || "")))
+              .slice(0, 4)
+              .map(transaction => ({
+                method:transaction.method,
+                confirmedAt:transaction.updatedAt || transaction.createdAt || null
+              }));
+            const isManager = [onChain.creator, onChain.curator].includes(address);
+            potActivityState = {
+              ...activityState,
+              invitations:isManager ? activityState.invitations : undefined
+            };
+          }
+        } catch (_) {
+          potActivityState = {
+            available:false,
+            error:"Pot action history could not be reconciled. Do not repeat an action until transaction status is checked."
+          };
+        }
+      }
+      sendJson(res, 200, {
+        pot:metadata,
+        onChain,
+        status:"Observed contract state",
+        potActivityState,
+        memberContributionStatus,
+        memberContributionError,
+        recentActivity
+      });
+    } catch (error) {
+      if (isMissingPotStorage(error)) {
+        sendJson(res, 404, {
+          pot:metadata,
+          onChain:null,
+          status:"Pot not found on Stellar Testnet",
+          error:`No on-chain Pot record exists for ${potId}. Saved application metadata is not proof of contract creation.`,
+          contractError:"HostError: Error(Storage, MissingValue)"
+        });
+        return true;
+      }
+      sendJson(res, 200, { pot:metadata, onChain:null, status:"Contract read unavailable", error:error.message });
+    }
+    return true;
+  }
+  if (pathname === "/api/pots" && req.method === "POST") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const body = await readJson(req);
+    const fixedContribution = parseXlmToStroops(body.contributionAmount);
+    const contributionFrequency = body.contributionFrequency ?? null;
+    if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 50 ||
+        !Number.isInteger(body.targetCount) || body.targetCount < 3 || body.targetCount > 10 ||
+        !fixedContribution || BigInt(fixedContribution) < 10_000_000n ||
+        (contributionFrequency !== null && !isContributionFrequency(contributionFrequency))) {
+      sendJson(res, 400, { error:"Invalid pot configuration" });
+      return true;
+    }
+    const potId = `POT-${crypto.randomBytes(5).toString("hex").toUpperCase().replace(/[ILO]/g, "X").slice(0,8).padEnd(8,"X")}`;
+    const pot = await activeStore.upsertPot({
+      potId,
+      name: body.name.trim(),
+      ownerAddress: address,
+      members: [address],
+      status: "Creation pending",
+      targetCount: body.targetCount,
+      fixedContribution,
+      contributionFrequency,
+      onChain: false
+    });
+    sendJson(res, 201, { pot });
+    return true;
+  }
+  if (pathname === "/api/contracts/prepare" && req.method === "POST") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const body = await readJson(req);
+    if (typeof body.method !== "string" || !Array.isArray(body.args) ||
+        body.source && body.source !== address) {
+      sendJson(res, 400, { error:"Invalid transaction preparation request" });
+      return true;
+    }
+    const disallowedPreparationMethods = new Set(["initialize","get_pot","get_refund"]);
+    if (disallowedPreparationMethods.has(body.method)) {
+      sendJson(res, 400, { error:"This contract operation is not prepared through this endpoint." });
+      return true;
+    }
+    const { METHODS } = require("./soroban-adapter");
+    const types = METHODS[body.method];
+    if (!types || types.length !== body.args.length) {
+      sendJson(res, 400, { error:"Unsupported contract method or argument count." });
+      return true;
+    }
+    const argMap = Object.fromEntries(types.map(([name], index) => [name, body.args[index]]));
+    if (typeof argMap.pot_id === "string" && !/^POT-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/.test(argMap.pot_id)) {
+      sendJson(res, 400, { error:"Invalid Pot ID." });
+      return true;
+    }
+    if (body.method === "create_pot") {
+      if (!Number.isInteger(Number(argMap.configured_target)) ||
+          Number(argMap.configured_target) < 3 || Number(argMap.configured_target) > 10 ||
+          !/^\d+$/.test(String(argMap.fixed_contribution)) ||
+          BigInt(argMap.fixed_contribution) < 10_000_000n) {
+        sendJson(res, 400, { error:"Invalid contribution or member capacity." });
+        return true;
+      }
+    }
+    if (body.method === "contribute") {
+      if (!/^\d+$/.test(String(argMap.amount)) ||
+          BigInt(argMap.amount) < 10_000_000n) {
+        sendJson(res, 400, { error:"Invalid contribution amount." });
+        return true;
+      }
+    }
+    const selfAddressArgumentsByMethod = {
+      create_pot:["creator"],
+      invite_member:["actor"],
+      revoke_invitation:["actor"],
+      join_pot:["invitee"],
+      start_round:["actor"],
+      contribute:["member"],
+      request_exit:["member"],
+      approve_exit:["actor"],
+      start_election:["initiator"],
+      vote_curator:["voter"],
+      propose_failure:["initiator"],
+      confirm_failure:["member"],
+      claim_refund:["member"],
+      burn_pot:["actor"]
+    };
+    for (const argName of selfAddressArgumentsByMethod[body.method] || []) {
+      if (Object.prototype.hasOwnProperty.call(argMap, argName) &&
+          typeof argMap[argName] === "string" && argMap[argName] !== address) {
+        sendJson(res, 403, { error:`${argName} must match the authenticated wallet.` });
+        return true;
+      }
+    }
+    try {
+      const contractConfig = getContractConfig(options.env || process.env);
+      const adapter = adapterFactory(contractConfig);
+      const prepared = await adapter.prepare(body.method, body.args, address);
+      const id = crypto.randomUUID();
+      await activeStore.recordTransaction({
+        id,
+        walletAddress: address,
+        potId: body.potId || null,
+        method: body.method,
+        status: "Prepared",
+        xdr: prepared.toXDR()
+      });
+      sendJson(res, 200, { id, status:"Prepared", xdr:prepared.toXDR(), networkPassphrase:contractConfig.passphrase });
+    } catch (error) {
+      sendJson(res, 503, { error:error.message });
+    }
+    return true;
+  }
+  if (pathname === "/api/contracts/submit" && req.method === "POST") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const body = await readJson(req);
+    if (typeof body.id !== "string" || typeof body.signedXdr !== "string") {
+      sendJson(res, 400, { error:"Invalid submitted transaction" });
+      return true;
+    }
+    const stored = await activeStore.getTransaction(body.id);
+    if (!stored || stored.walletAddress !== address) {
+      sendJson(res, 404, {
+        error:"The saved transaction record is unavailable for this authenticated wallet.",
+        code:"TRANSACTION_RECORD_NOT_FOUND",
+        outcome:"unresolved"
+      });
+      return true;
+    }
+    try {
+      const contractConfig = getContractConfig(options.env || process.env);
+      const adapter = adapterFactory(contractConfig);
+      let signed;
+      let storedBody;
+      let signedBody;
+      try {
+        signed = StellarSdk.TransactionBuilder.fromXDR(body.signedXdr, contractConfig.passphrase);
+        storedBody = transactionBody(stored.xdr, contractConfig.passphrase);
+        signedBody = transactionBody(body.signedXdr, contractConfig.passphrase);
+      } catch (_) {
+        sendJson(res, 400, { error:"Malformed signed transaction" });
+        return true;
+      }
+      if (!stored.xdr || storedBody !== signedBody) {
+        sendJson(res, 400, { error:"Signed transaction does not match the prepared transaction" });
+        return true;
+      }
+      if (signed.source !== address) {
+        sendJson(res, 403, { error:"Signed transaction source does not match the authenticated wallet" });
+        return true;
+      }
+      const hash = transactionHash(signed);
+      if (stored.hash) {
+        if (stored.hash.toLowerCase() !== hash.toLowerCase()) {
+          sendJson(res, 409, {
+            id:body.id,
+            status:"UNRESOLVED",
+            hash:stored.hash,
+            error:"A different transaction hash is already associated with this transaction record."
+          });
+          return true;
+        }
+        sendJson(res, 200, {
+          id:body.id,
+          status:stored.status === "SUCCESS" || stored.status === "FAILED"
+            ? stored.status
+            : "SUBMITTED",
+          hash:stored.hash,
+          alreadySubmitted:true
+        });
+        return true;
+      }
+      const claimed = await activeStore.claimTransactionSubmission(body.id, address, hash);
+      if (!claimed) {
+        const latest = await activeStore.getTransaction(body.id);
+        if (latest?.walletAddress === address && latest.hash?.toLowerCase() === hash.toLowerCase()) {
+          sendJson(res, 200, {
+            id:body.id,
+            status:latest.status === "SUCCESS" || latest.status === "FAILED" ? latest.status : "SUBMITTED",
+            hash:latest.hash,
+            alreadySubmitted:true
+          });
+          return true;
+        }
+        sendJson(res, 409, {
+          id:body.id,
+          status:"UNRESOLVED",
+          hash:latest?.hash || null,
+          error:"This transaction is no longer available for a first submission."
+        });
+        return true;
+      }
+      try {
+        const sent = await adapter.send(body.signedXdr);
+        const sentHash = typeof sent.hash === "string" ? sent.hash.toLowerCase() : null;
+        if (sentHash && sentHash !== hash.toLowerCase()) {
+          sendJson(res, 202, {
+            id:body.id,
+            status:"UNRESOLVED",
+            chainStatus:sent.status || "UNKNOWN",
+            hash,
+            message:"The RPC returned a different hash; the submitted transaction remains unresolved."
+          });
+          return true;
+        }
+        const status = sent.status === "PENDING" || sent.status === "DUPLICATE"
+          ? "Submitted"
+          : "Submitting";
+        await activeStore.recordTransaction({ ...claimed, status, hash });
+        sendJson(res, 202, {
+          id:body.id,
+          status:sent.status === "PENDING" || sent.status === "DUPLICATE" ? "SUBMITTED" : "UNRESOLVED",
+          chainStatus:sent.status || "UNKNOWN",
+          hash,
+          submissionError:sent.status === "ERROR" ? "The RPC did not accept the transaction for immediate tracking." : undefined
+        });
+      } catch (error) {
+        await activeStore.recordTransaction({ ...claimed, status:"Submitting", hash });
+        sendJson(res, 202, {
+          id:body.id,
+          status:"UNRESOLVED",
+          hash,
+          submissionError:`The RPC submission response was unavailable: ${error.message}`
+        });
+      }
+    } catch (error) {
+      sendJson(res, 502, { error:error.message });
+    }
+    return true;
+  }
+  if (/^\/api\/contracts\/transactions\/[^/]+$/.test(pathname) && req.method === "GET") {
+    const address = await sessionAddress(req);
+    if (!address) { sendJson(res, 401, { error:"Authentication required" }); return true; }
+    const id = pathname.split("/").pop();
+    const stored = await activeStore.getTransaction(id);
+    if (!stored || stored.walletAddress !== address) {
+      sendJson(res, 404, {
+        error:"The saved transaction record is unavailable for this authenticated wallet.",
+        code:"TRANSACTION_RECORD_NOT_FOUND",
+        outcome:"unresolved"
+      });
+      return true;
+    }
+    if (stored.hash) {
+      try {
+        const contractConfig = getContractConfig(options.env || process.env);
+        const adapter = adapterFactory(contractConfig);
+        const observed = await adapter.getTransaction(stored.hash);
+        const chainStatus = String(observed.status || "UNKNOWN").toUpperCase();
+        const status = chainStatus === "SUCCESS" || chainStatus === "FAILED"
+          ? chainStatus
+          : chainStatus === "PENDING" ? "PENDING" : "UNRESOLVED";
+        if (status === "SUCCESS" || status === "FAILED") {
+          await activeStore.recordTransaction({ ...stored, status });
+        } else if (stored.status !== "Submitted" && stored.status !== "Submitting") {
+          await activeStore.recordTransaction({ ...stored, status:"Submitted" });
+        }
+        let potStateVerified = null;
+        let contractReadError;
+        if (status === "SUCCESS" && stored.potId) {
+          try {
+            const onChain = await adapter.read("get_pot", [stored.potId], address);
+            if (onChain?.pot_id !== stored.potId) {
+              throw new Error("The confirmed transaction did not return the expected Pot ID.");
+            }
+            const metadata = await activeStore.getPot(stored.potId);
+            if (metadata) {
+              const round = Number(onChain.round);
+              const confirmedAt = Number(observed.createdAt);
+              const startsScheduleCycle = stored.method === "start_round" &&
+                Number.isInteger(round) && round > 0 &&
+                Number.isFinite(confirmedAt) && confirmedAt > 0;
+              const scheduleAnchorAt = startsScheduleCycle
+                ? new Date(confirmedAt).toISOString()
+                : metadata.scheduleAnchorAt || null;
+              await activeStore.upsertPot({
+                ...metadata,
+                name:onChain.name || metadata.name,
+                members:Array.isArray(onChain.members) ? onChain.members : metadata.members,
+                targetCount:onChain.target_count ?? metadata.targetCount,
+                fixedContribution:onChain.fixed_contribution ?? metadata.fixedContribution,
+                scheduleAnchorRound:startsScheduleCycle ? round : metadata.scheduleAnchorRound || null,
+                scheduleAnchorAt,
+                onChain:true,
+                status:lifecycleStatus(onChain)
+              });
+            }
+            potStateVerified = Boolean(metadata);
+          } catch (error) {
+            potStateVerified = false;
+            contractReadError = error.message;
+          }
+        }
+        sendJson(res, 200, {
+          id,
+          status,
+          chainStatus,
+          hash:stored.hash,
+          potStateVerified,
+          contractReadError,
+          failureReason:status === "FAILED" ? transactionFailureReason(observed) : undefined
+        });
+        return true;
+      } catch (error) {
+        sendJson(res, 200, {
+          id,
+          status:"UNRESOLVED",
+          chainStatus:null,
+          hash:stored.hash,
+          reconciliationError:error.message
+        });
+        return true;
+      }
+    }
+    sendJson(res, 200, {
+      id,
+      status:stored.status === "Prepared" ? "PREPARED" : "UNRESOLVED",
+      chainStatus:null,
+      hash:null,
+      message:"No network transaction hash has been recorded; the transaction outcome is not confirmed."
+    });
     return true;
   }
   if (pathname === "/api" || pathname.startsWith("/api/")) {
@@ -452,4 +1185,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createServer, getRuntimeConfig, resolvePublicFile };
+module.exports = { createServer, getRuntimeConfig, resolvePublicFile, parseXlmToStroops, lifecycleStatus };

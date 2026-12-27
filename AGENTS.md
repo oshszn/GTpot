@@ -59,7 +59,9 @@ These skill directories include their required companion reference documents. Re
 - The creator is the first member and first payout recipient.
 - Payout order is sequential; membership and payout order are locked after activation.
 - Contributions are fixed and manual.
-- Payout is creator-triggered after all required contributions are confirmed.
-- Automatic payouts, USDC/multi-asset support and unapproved recovery/refund features are not in MVP.
+- Payout is permissionless after the round is fully funded.
+- A separate payout transaction must derive recipient and amount from contract state.
+- USDC/multi-asset support and administrative recovery are not in MVP.
+- The contract is one shared Soroban instance with pot-scoped storage and accounting.
 - Never request or store secret keys or recovery phrases.
 - Critical contract rules must be enforced on-chain rather than only in frontend UI.

@@ -5,8 +5,20 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "build": "node build-check.js",
+    "worker": "node worker.js",
+    "build": "esbuild wallet-kit-entry.js --bundle --platform=browser --format=iife --outfile=wallet-kit.bundle.js && node build-check.js",
     "test": "node --test",
+    "qa:setup": "node qa/qa-runner.js setup",
+    "qa:wallets": "node qa/qa-runner.js wallets",
+    "qa:fund": "node qa/qa-runner.js fund",
+    "qa:verify": "node qa/qa-runner.js verify",
+    "qa:browser": "playwright test --config=playwright.qa.config.js",
+    "qa:phase4": "playwright test --config=playwright.phase4.config.js",
+    "qa:phase4:live": "playwright test --config=playwright.phase4-live.config.js",
+    "qa:status": "node qa/qa-runner.js status",
+    "qa:cli": "node qa/qa-runner.js cli",
+    "qa:phase3:prepare": "node qa/phase3-lifecycle.js prepare",
+    "qa:phase3:run": "node qa/phase3-lifecycle.js run",
     "contract:test": "cargo test",
     "contract:build": "stellar contract build"
   },
@@ -17,6 +29,7 @@
     "dotenv": "^18.0.10"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "esbuild": "^0.28.2",
     "supabase": "^3.7.0"
   }
