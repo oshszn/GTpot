@@ -7,6 +7,7 @@
     "dev": "node server.js",
     "worker": "node worker.js",
     "build": "esbuild wallet-kit-entry.js --bundle --platform=browser --format=iife --outfile=wallet-kit.bundle.js && node build-check.js",
+    "vercel-build": "npm run build && node build-vercel.js",
     "test": "node --test",
     "qa:setup": "node qa/qa-runner.js setup",
     "qa:wallets": "node qa/qa-runner.js wallets",

@@ -15,6 +15,8 @@ const TESTNET = StellarSdk.Networks.TESTNET;
 function createMemoryStore() {
   const profiles = new Map();
   const sessions = new Map();
+  const authChallenges = new Map();
+  const authChallengeRateLimits = new Map();
   const acceptances = [];
   const pots = new Map();
   const transactions = new Map();
@@ -22,6 +24,8 @@ function createMemoryStore() {
   return {
     profiles,
     sessions,
+    authChallenges,
+    authChallengeRateLimits,
     acceptances,
     pots,
     transactions,
@@ -43,6 +47,35 @@ function createMemoryStore() {
     },
     async getSessionAddress(token) {
       return sessions.get(token) || null;
+    },
+    async consumeAuthChallengeRateLimit(clientHash) {
+      const now = Date.now();
+      let bucket = authChallengeRateLimits.get(clientHash);
+      if (!bucket || bucket.windowStartedAt <= now - 300000) {
+        bucket = { windowStartedAt:now, requestCount:0 };
+      }
+      if (bucket.requestCount >= 10) {
+        authChallengeRateLimits.set(clientHash, bucket);
+        return false;
+      }
+      bucket.requestCount++;
+      authChallengeRateLimits.set(clientHash, bucket);
+      return true;
+    },
+    async createAuthChallenge(flowToken, address, transaction, expiresAt) {
+      for (const [key, challenge] of authChallenges) {
+        if (challenge.expiresAt <= Date.now()) authChallenges.delete(key);
+      }
+      const key = `${crypto.createHash("sha256").update(flowToken).digest("hex")}:${address}`;
+      authChallenges.set(key, { transaction, expiresAt });
+      return true;
+    },
+    async consumeAuthChallenge(flowToken, address) {
+      const key = `${crypto.createHash("sha256").update(flowToken).digest("hex")}:${address}`;
+      const challenge = authChallenges.get(key);
+      if (!challenge) return null;
+      authChallenges.delete(key);
+      return challenge;
     },
     async deleteSession(token) {
       sessions.delete(token);
@@ -104,7 +137,7 @@ async function startTestServer(t, store = createMemoryStore(), overrides = {}) {
   const server = createServer({
     ...overrides,
     store,
-    serverKeypair: StellarSdk.Keypair.random(),
+    serverKeypair: overrides.serverKeypair || StellarSdk.Keypair.random(),
     config: {
       production: true,
       port: 0,
@@ -320,6 +353,55 @@ test("SEP-10 sessions are wallet-bound and require logout before switching", asy
   const sessionResponse = await fetch(`${url}/api/me`, { headers: { Cookie: requestCookies } });
   assert.equal(sessionResponse.status, 200);
   assert.equal((await sessionResponse.json()).address, activeWallet.publicKey());
+});
+
+test("SEP-10 challenges survive serverless instances and are consumed once", async t => {
+  const store = createMemoryStore();
+  const serverKeypair = StellarSdk.Keypair.random();
+  const firstInstance = await startTestServer(t, store, { serverKeypair });
+  const secondInstance = await startTestServer(t, store, { serverKeypair });
+  const wallet = StellarSdk.Keypair.random();
+
+  const challengeResponse = await requestChallenge(firstInstance.url, wallet.publicKey());
+  assert.equal(challengeResponse.status, 200);
+  const challenge = await challengeResponse.json();
+  const flowCookie = cookiePair(challengeResponse, COOKIE_NAME);
+  const transaction = StellarSdk.TransactionBuilder.fromXDR(challenge.transaction, TESTNET);
+  transaction.sign(wallet);
+  const signedTransaction = transaction.toXDR();
+  const headers = jsonHeaders({ Cookie:flowCookie });
+
+  const [firstVerification, concurrentVerification] = await Promise.all([
+    fetch(`${secondInstance.url}/api/auth/verify`, {
+      method:"POST",
+      headers,
+      body:JSON.stringify({ address:wallet.publicKey(), signedTransaction })
+    }),
+    fetch(`${firstInstance.url}/api/auth/verify`, {
+      method:"POST",
+      headers,
+      body:JSON.stringify({ address:wallet.publicKey(), signedTransaction })
+    })
+  ]);
+  const statuses = [firstVerification.status, concurrentVerification.status];
+  assert.equal(statuses.filter(status => status === 200).length, 1);
+  assert.ok(statuses.every(status => status === 200 || status === 400 || status === 409));
+  assert.equal(store.authChallenges.size, 0);
+});
+
+test("unauthenticated challenge creation is rate-limited across fresh flow cookies", async t => {
+  const { url, store } = await startTestServer(t);
+  const wallet = StellarSdk.Keypair.random();
+
+  for (let request = 0; request < 10; request++) {
+    const response = await requestChallenge(url, wallet.publicKey());
+    assert.equal(response.status, 200);
+  }
+  const limited = await requestChallenge(url, wallet.publicKey());
+
+  assert.equal(limited.status, 429);
+  assert.equal(store.authChallenges.size, 10);
+  assert.equal(store.authChallengeRateLimits.size, 1);
 });
 
 test("wallet switch requires logout and authenticates the newly selected account", async t => {

@@ -1,6 +1,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const net = require("node:net");
 const crypto = require("node:crypto");
 require("dotenv").config({ path: path.join(__dirname, ".env.local") });
 const StellarSdk = require("@stellar/stellar-sdk");
@@ -27,12 +28,12 @@ const mime = {
 const TESTNET = StellarSdk.Networks.TESTNET;
 const signingKeyFile = path.join(root, ".gtpot-sep10-dev-key");
 const MAX_JSON_BODY_BYTES = 16 * 1024;
-const MAX_PENDING_CHALLENGES = 10000;
 
-function getRuntimeConfig(env = process.env, hasPersistentStore = supabaseStore.isConfigured) {
+function getRuntimeConfig(env = process.env, hasPersistentStore = supabaseStore.isConfigured, options = {}) {
   const production = env.NODE_ENV === "production";
-  const port = Number(env.PORT || (production ? 0 : 4173));
-  if (!Number.isInteger(port) || port < (production ? 1 : 0) || port > 65535) {
+  const serverless = options.serverless === true;
+  const port = serverless ? null : Number(env.PORT || (production ? 0 : 4173));
+  if (!serverless && (!Number.isInteger(port) || port < (production ? 1 : 0) || port > 65535)) {
     throw new Error("PORT must be a valid TCP port.");
   }
 
@@ -61,8 +62,9 @@ function getRuntimeConfig(env = process.env, hasPersistentStore = supabaseStore.
 
   return {
     production,
+    serverless,
     port,
-    host: env.HOST || (production ? "0.0.0.0" : "127.0.0.1"),
+    host: serverless ? null : env.HOST || (production ? "0.0.0.0" : "127.0.0.1"),
     authDomain,
     appOrigin,
     sessionCookieName: production ? "__Host-gtpot_session" : "gtpot_session"
@@ -300,12 +302,13 @@ function securityHeaders(production) {
 
 function createServer(options = {}) {
   const activeStore = options.store || store;
+  const env = options.env || process.env;
   const config = options.config || getRuntimeConfig(
-    options.env || process.env,
-    options.hasPersistentStore ?? supabaseStore.isConfigured
+    env,
+    options.hasPersistentStore ?? supabaseStore.isConfigured,
+    { serverless:options.serverless === true }
   );
-  const serverKeypair = options.serverKeypair || loadServerKeypair(options.env || process.env, config.production);
-  const challenges = options.challenges || new Map();
+  const serverKeypair = options.serverKeypair || loadServerKeypair(env, config.production);
   const adapterFactory = options.adapterFactory || (contractConfig => new SorobanAdapter(contractConfig));
   const baseSecurityHeaders = securityHeaders(config.production);
   const sessionMaxAge = 86400;
@@ -325,6 +328,17 @@ function createServer(options = {}) {
     const error = new Error(message);
     error.statusCode = statusCode;
     return error;
+  }
+
+  function authChallengeRateLimitKey(req) {
+    const forwardedAddress = config.serverless
+      ? String(req.headers["x-vercel-forwarded-for"] || "").split(",")[0].trim()
+      : "";
+    const clientAddress = config.serverless ? forwardedAddress : req.socket?.remoteAddress;
+    if (!clientAddress || net.isIP(clientAddress) === 0) {
+      throw requestError(503, "Request client identity is unavailable.");
+    }
+    return crypto.createHmac("sha256", serverKeypair.secret()).update(clientAddress).digest("hex");
   }
 
   function readJson(req) {
@@ -397,18 +411,17 @@ function createServer(options = {}) {
       sendJson(res, 409, { error: "Log out before connecting another wallet." });
       return true;
     }
+    const withinRateLimit = await activeStore.consumeAuthChallengeRateLimit(
+      authChallengeRateLimitKey(req)
+    );
+    if (!withinRateLimit) {
+      sendJson(res, 429, { error:"Too many authentication challenges. Try again later." });
+      return true;
+    }
     if (!flowToken) flowToken = createSessionToken(serverKeypair);
     const body = await readJson(req);
     if (typeof body.address !== "string" || !StellarSdk.StrKey.isValidEd25519PublicKey(body.address)) {
       sendJson(res, 400, { error: "Invalid Stellar address" });
-      return true;
-    }
-    for (const [address, pending] of challenges) {
-      if (pending.expiresAt <= Date.now()) challenges.delete(address);
-    }
-    const challengeKey = `${flowToken}:${body.address}`;
-    if (!challenges.has(challengeKey) && challenges.size >= MAX_PENDING_CHALLENGES) {
-      sendJson(res, 429, { error: "Too many pending authentication challenges." });
       return true;
     }
     const challenge = StellarSdk.WebAuth.buildChallengeTx(
@@ -419,7 +432,12 @@ function createServer(options = {}) {
       TESTNET,
       config.authDomain
     );
-    challenges.set(challengeKey, { transaction: challenge, expiresAt: Date.now() + 300000, flowToken });
+    await activeStore.createAuthChallenge(
+      flowToken,
+      body.address,
+      challenge,
+      Date.now() + 300000
+    );
     sendJson(res, 200, { transaction: challenge, networkPassphrase: TESTNET }, {
       "Set-Cookie": `${config.sessionCookieName}=${flowToken}; HttpOnly; SameSite=Lax; Path=/; Max-Age=300${config.production ? "; Secure" : ""}`
     });
@@ -438,14 +456,12 @@ function createServer(options = {}) {
       sendJson(res, 400, { error:"Malformed authentication request" });
       return true;
     }
-    const challengeKey = `${flowToken}:${body.address}`;
-    const pending = challenges.get(challengeKey);
+    const pending = await activeStore.consumeAuthChallenge(flowToken, body.address);
     if (!pending) {
       sendJson(res, 400, { error:"Authentication challenge not found" });
       return true;
     }
     if (pending.expiresAt <= Date.now()) {
-      challenges.delete(challengeKey);
       sendJson(res, 400, { error:"Authentication challenge expired" });
       return true;
     }
@@ -475,7 +491,6 @@ function createServer(options = {}) {
       sendJson(res, 401, { error: "Wallet ownership verification failed" });
       return true;
     }
-    challenges.delete(challengeKey);
     try {
       const profile = await activeStore.getOrCreateProfile(body.address);
       await activeStore.createSession(body.address, sessionMaxAge * 1000, flowToken);

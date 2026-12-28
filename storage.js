@@ -4,9 +4,12 @@ const crypto = require("crypto");
 const supabaseStore = require("./storage-supabase");
 
 const dataFile = path.join(__dirname, "gtpot-data.json");
+const AUTH_CHALLENGE_RATE_LIMIT = 10;
+const AUTH_CHALLENGE_RATE_WINDOW_MS = 5 * 60 * 1000;
+const MAX_EXPIRED_AUTH_RECORDS_PER_CLEANUP = 100;
 
 function emptyData() {
-  return { profiles: {}, sessions: {}, pots: {}, transactions: {}, notifications: {}, indexedEvents: {}, indexerCheckpoints: {}, notificationOutbox: {} };
+  return { profiles: {}, sessions: {}, authChallenges: {}, authChallengeRateLimits: {}, authChallengeExpiryQueue: [], authChallengeRateLimitExpiryQueue: [], pots: {}, transactions: {}, notifications: {}, indexedEvents: {}, indexerCheckpoints: {}, notificationOutbox: {} };
 }
 
 function readData() {
@@ -14,6 +17,10 @@ function readData() {
     const data = JSON.parse(fs.readFileSync(dataFile, "utf8"));
     data.profiles ||= {};
     data.sessions ||= {};
+    data.authChallenges ||= {};
+    data.authChallengeRateLimits ||= {};
+    data.authChallengeExpiryQueue ||= [];
+    data.authChallengeRateLimitExpiryQueue ||= [];
     data.pots ||= {};
     data.transactions ||= {};
     data.notifications ||= {};
@@ -65,6 +72,56 @@ function sessionHash(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+function pruneExpiredAuthRecords(records, expiryQueue, now) {
+  let removed = 0;
+  let processed = 0;
+  while (processed < MAX_EXPIRED_AUTH_RECORDS_PER_CLEANUP &&
+         expiryQueue.length &&
+         expiryQueue[0].expiresAt <= now) {
+    const expired = popExpiry(expiryQueue);
+    processed++;
+    const current = records[expired.key];
+    if (current && current.expiresAt === expired.expiresAt) {
+      delete records[expired.key];
+      removed++;
+    }
+  }
+  return removed;
+}
+
+function pushExpiry(expiryQueue, item) {
+  let index = expiryQueue.length;
+  expiryQueue.push(item);
+  while (index > 0) {
+    const parentIndex = Math.floor((index - 1) / 2);
+    if (expiryQueue[parentIndex].expiresAt <= item.expiresAt) break;
+    expiryQueue[index] = expiryQueue[parentIndex];
+    index = parentIndex;
+  }
+  expiryQueue[index] = item;
+}
+
+function popExpiry(expiryQueue) {
+  const earliest = expiryQueue[0];
+  const last = expiryQueue.pop();
+  if (expiryQueue.length === 0) return earliest;
+
+  let index = 0;
+  while (true) {
+    let childIndex = (index * 2) + 1;
+    if (childIndex >= expiryQueue.length) break;
+    if (childIndex + 1 < expiryQueue.length &&
+        expiryQueue[childIndex + 1].expiresAt < expiryQueue[childIndex].expiresAt) {
+      childIndex++;
+    }
+    if (last.expiresAt <= expiryQueue[childIndex].expiresAt) break;
+    expiryQueue[index] = expiryQueue[childIndex];
+    index = childIndex;
+  }
+  expiryQueue[index] = last;
+  return earliest;
+}
+
 async function getSessionAddress(token) {
   if (supabaseStore.isConfigured) return supabaseStore.getSessionAddress(token);
   if (!token) return null;
@@ -72,6 +129,64 @@ async function getSessionAddress(token) {
   const session = data.sessions[sessionHash(token)];
   if (!session || session.expiresAt <= Date.now()) return null;
   return session.address;
+}
+
+async function createAuthChallenge(flowToken, address, transaction, expiresAt) {
+  if (supabaseStore.isConfigured) {
+    return supabaseStore.createAuthChallenge(flowToken, address, transaction, expiresAt);
+  }
+  const data = readData();
+  pruneExpiredAuthRecords(data.authChallenges, data.authChallengeExpiryQueue, Date.now());
+  const key = `${sessionHash(flowToken)}:${address}`;
+  data.authChallenges[key] = { transaction, expiresAt };
+  pushExpiry(data.authChallengeExpiryQueue, { key, expiresAt });
+  writeData(data);
+  return true;
+}
+
+async function consumeAuthChallengeRateLimit(clientHash) {
+  if (supabaseStore.isConfigured) {
+    return supabaseStore.consumeAuthChallengeRateLimit(clientHash);
+  }
+  const data = readData();
+  const now = Date.now();
+  pruneExpiredAuthRecords(data.authChallenges, data.authChallengeExpiryQueue, now);
+  pruneExpiredAuthRecords(data.authChallengeRateLimits, data.authChallengeRateLimitExpiryQueue, now);
+
+  let bucket = data.authChallengeRateLimits[clientHash];
+  if (!bucket || bucket.windowStartedAt <= now - AUTH_CHALLENGE_RATE_WINDOW_MS) {
+    bucket = {
+      windowStartedAt:now,
+      requestCount:0,
+      expiresAt:now + AUTH_CHALLENGE_RATE_WINDOW_MS * 2
+    };
+    pushExpiry(data.authChallengeRateLimitExpiryQueue, {
+      key:clientHash,
+      expiresAt:bucket.expiresAt
+    });
+  }
+  if (bucket.requestCount >= AUTH_CHALLENGE_RATE_LIMIT) {
+    data.authChallengeRateLimits[clientHash] = bucket;
+    writeData(data);
+    return false;
+  }
+  bucket.requestCount++;
+  data.authChallengeRateLimits[clientHash] = bucket;
+  writeData(data);
+  return true;
+}
+
+async function consumeAuthChallenge(flowToken, address) {
+  if (supabaseStore.isConfigured) {
+    return supabaseStore.consumeAuthChallenge(flowToken, address);
+  }
+  const data = readData();
+  const key = `${sessionHash(flowToken)}:${address}`;
+  const challenge = data.authChallenges[key];
+  if (!challenge) return null;
+  delete data.authChallenges[key];
+  writeData(data);
+  return challenge;
 }
 
 async function deleteSession(token) {
@@ -291,6 +406,9 @@ module.exports = {
   getOrCreateProfile,
   createSession,
   getSessionAddress,
+  createAuthChallenge,
+  consumeAuthChallengeRateLimit,
+  consumeAuthChallenge,
   deleteSession,
   recordLegalAcceptance,
   listPots,
@@ -308,9 +426,10 @@ module.exports = {
   listIndexedEventsByHashes,
   enqueueNotification,
   listPendingNotifications,
-  updateNotificationOutbox
-  ,
+  updateNotificationOutbox,
   listNotifications,
+  pruneExpiredAuthRecords,
+  pushExpiry,
   markNotificationRead,
   recordIndexedEvents,
   listIndexerWalletAddresses

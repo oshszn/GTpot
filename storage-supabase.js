@@ -57,6 +57,55 @@ function createSupabaseStore() {
 
 const supabase = createSupabaseStore();
 
+function createAuthChallengeRepository(client) {
+  function hashFlowToken(flowToken) {
+    return crypto.createHash("sha256").update(flowToken).digest("hex");
+  }
+
+  return {
+    async createAuthChallenge(flowToken, address, transaction, expiresAt) {
+      if (!client) return null;
+      const { error } = await client
+        .from("gtpot_auth_challenges")
+        .upsert({
+          flow_token_hash:hashFlowToken(flowToken),
+          wallet_address:address,
+          challenge_transaction:transaction,
+          expires_at:new Date(expiresAt).toISOString()
+        }, { onConflict:"flow_token_hash,wallet_address" });
+      if (error) throw error;
+      return true;
+    },
+    async consumeAuthChallengeRateLimit(clientHash) {
+      if (!client) return null;
+      const { data, error } = await client.rpc(
+        "gtpot_consume_auth_challenge_rate_limit",
+        { p_client_hash:clientHash }
+      );
+      if (error) throw error;
+      return data === true;
+    },
+    async consumeAuthChallenge(flowToken, address) {
+      if (!client) return null;
+      const { data, error } = await client
+        .from("gtpot_auth_challenges")
+        .delete()
+        .eq("flow_token_hash", hashFlowToken(flowToken))
+        .eq("wallet_address", address)
+        .select("challenge_transaction,expires_at")
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return null;
+      return {
+        transaction:data.challenge_transaction,
+        expiresAt:Date.parse(data.expires_at)
+      };
+    }
+  };
+}
+
+const authChallengeRepository = createAuthChallengeRepository(supabase);
+
 async function getProfile(address) {
   if (!supabase) return null;
   const { data, error } = await supabase
@@ -464,6 +513,10 @@ async function listIndexerWalletAddresses() {
 
 module.exports = {
   isConfigured: Boolean(supabase),
+  createAuthChallengeRepository,
+  createAuthChallenge:authChallengeRepository.createAuthChallenge,
+  consumeAuthChallengeRateLimit:authChallengeRepository.consumeAuthChallengeRateLimit,
+  consumeAuthChallenge:authChallengeRepository.consumeAuthChallenge,
   mapPotRow,
   mapTransactionRow,
   mapIndexedEventRow,
