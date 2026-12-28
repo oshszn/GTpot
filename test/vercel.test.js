@@ -125,6 +125,6 @@ test("Stellar domain metadata publishes only the public key derived from the con
 
   assert.match(toml, new RegExp(`^SIGNING_KEY = "${keypair.publicKey()}"$`, "m"));
   assert.match(toml, /NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"/);
+  assert.match(toml, /^WEB_AUTH_ENDPOINT = "https:\/\/grouptrustpot\.xyz\/api\/auth"$/m);
   assert.equal(toml.includes(secret), false);
-  assert.equal(toml.includes("WEB_AUTH_ENDPOINT"), false);
 });

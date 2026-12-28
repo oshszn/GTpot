@@ -277,6 +277,23 @@ function createSessionToken(serverKeypair) {
   return `${nonce}${signature}`;
 }
 
+function createSep10Jwt(serverKeypair, authDomain, address, memo) {
+  const now = Math.floor(Date.now() / 1000);
+  const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const header = encode({ alg:"HS256", typ:"JWT" });
+  const payload = encode({
+    iss:`https://${authDomain}`,
+    sub:memo ? `${address}:${memo}` : address,
+    iat:now,
+    exp:now + 86400,
+    jti:crypto.randomBytes(16).toString("hex")
+  });
+  const signature = crypto.createHmac("sha256", serverKeypair.secret())
+    .update(`${header}.${payload}`)
+    .digest("base64url");
+  return `${header}.${payload}.${signature}`;
+}
+
 function getCookieValue(req, name, serverKeypair) {
   const prefix = `${name}=`;
   const cookie = (req.headers.cookie || "").split(";").map(value => value.trim()).find(value => value.startsWith(prefix));
@@ -341,14 +358,8 @@ function createServer(options = {}) {
     return crypto.createHmac("sha256", serverKeypair.secret()).update(clientAddress).digest("hex");
   }
 
-  function readJson(req) {
+  function readTextBody(req) {
     return new Promise((resolve, reject) => {
-      const contentType = req.headers["content-type"] || "";
-      if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
-        reject(requestError(415, "Content-Type must be application/json."));
-        return;
-      }
-
       const contentLength = Number(req.headers["content-length"] || 0);
       if (contentLength > MAX_JSON_BODY_BYTES) {
         reject(requestError(413, "Request body is too large."));
@@ -370,19 +381,46 @@ function createServer(options = {}) {
           reject(requestError(413, "Request body is too large."));
           return;
         }
-        try {
-          const value = body ? JSON.parse(body) : {};
-          if (!value || Array.isArray(value) || typeof value !== "object") {
-            reject(requestError(400, "A JSON object is required."));
-            return;
-          }
-          resolve(value);
-        } catch (_) {
-          reject(requestError(400, "Invalid JSON."));
-        }
+        resolve(body);
       });
       req.on("error", reject);
     });
+  }
+
+  function readJson(req) {
+    const contentType = req.headers["content-type"] || "";
+    if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
+      return Promise.reject(requestError(415, "Content-Type must be application/json."));
+    }
+    return readTextBody(req).then(body => {
+      try {
+        const value = body ? JSON.parse(body) : {};
+        if (!value || Array.isArray(value) || typeof value !== "object") {
+          throw requestError(400, "A JSON object is required.");
+        }
+        return value;
+      } catch (error) {
+        if (error.statusCode) throw error;
+        throw requestError(400, "Invalid JSON.");
+      }
+    });
+  }
+
+  function readSep10PostBody(req) {
+    const contentType = req.headers["content-type"] || "";
+    if (/^application\/json(?:\s*;|$)/i.test(contentType)) {
+      return readJson(req);
+    }
+    if (/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(contentType)) {
+      return readTextBody(req).then(body => {
+        const params = new URLSearchParams(body);
+        return { transaction:params.get("transaction") };
+      });
+    }
+    return Promise.reject(requestError(
+      415,
+      "Content-Type must be application/json or application/x-www-form-urlencoded."
+    ));
   }
 
   async function sessionAddress(req) {
@@ -391,19 +429,143 @@ function createServer(options = {}) {
   }
 
   async function api(req, res) {
-    const pathname = new URL(req.url, "http://localhost").pathname;
+    const requestUrl = new URL(req.url, "http://localhost");
+    const pathname = requestUrl.pathname;
     if (pathname === "/api" || pathname.startsWith("/api/")) {
       res.setHeader("Cache-Control", "no-store");
+    }
+    if (pathname === "/api/auth") {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, baseSecurityHeaders);
+        res.end();
+        return true;
+      }
     }
     if (pathname === "/api/health" && req.method === "GET") {
       sendJson(res, 200, { status:"ok" });
       return true;
     }
     if (req.method === "POST" && pathname.startsWith("/api/") &&
+        pathname !== "/api/auth" &&
         !originIsAllowed(req, config.appOrigin)) {
       sendJson(res, 403, { error: "Request origin is not allowed." });
       return true;
     }
+  if (pathname === "/api/auth" && req.method === "GET") {
+    const account = requestUrl.searchParams.get("account");
+    const homeDomain = requestUrl.searchParams.get("home_domain");
+    const memo = requestUrl.searchParams.get("memo");
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(account)) {
+      sendJson(res, 400, { error:"Invalid Stellar account." });
+      return true;
+    }
+    if (homeDomain && homeDomain !== config.authDomain) {
+      sendJson(res, 400, { error:"Unsupported home domain." });
+      return true;
+    }
+    const withinRateLimit = await activeStore.consumeAuthChallengeRateLimit(
+      authChallengeRateLimitKey(req)
+    );
+    if (!withinRateLimit) {
+      sendJson(res, 429, { error:"Too many authentication challenges. Try again later." });
+      return true;
+    }
+    let challenge;
+    try {
+      challenge = StellarSdk.WebAuth.buildChallengeTx(
+        serverKeypair,
+        account,
+        config.authDomain,
+        900,
+        TESTNET,
+        config.authDomain,
+        memo
+      );
+    } catch (_) {
+      sendJson(res, 400, { error:"Invalid SEP-10 challenge parameters." });
+      return true;
+    }
+    const challengeBody = challengeTransactionBody(challenge);
+    await activeStore.createAuthChallenge(
+      challengeBody,
+      account,
+      challenge,
+      Date.now() + 900000
+    );
+    sendJson(res, 200, {
+      transaction:challenge,
+      network_passphrase:TESTNET
+    });
+    return true;
+  }
+  if (pathname === "/api/auth" && req.method === "POST") {
+    const requestBody = await readSep10PostBody(req);
+    if (typeof requestBody.transaction !== "string" || !requestBody.transaction) {
+      sendJson(res, 400, { error:"A signed challenge transaction is required." });
+      return true;
+    }
+    let signedBody;
+    let readChallenge;
+    try {
+      signedBody = challengeTransactionBody(requestBody.transaction);
+      readChallenge = StellarSdk.WebAuth.readChallengeTx(
+        requestBody.transaction,
+        serverKeypair.publicKey(),
+        TESTNET,
+        [config.authDomain],
+        config.authDomain
+      );
+    } catch (_) {
+      sendJson(res, 400, { error:"Malformed or invalid challenge transaction." });
+      return true;
+    }
+    const clientAddress = readChallenge.clientAccountID;
+    const pending = await activeStore.consumeAuthChallenge(signedBody, clientAddress);
+    if (!pending) {
+      sendJson(res, 400, { error:"Authentication challenge not found." });
+      return true;
+    }
+    if (pending.expiresAt <= Date.now()) {
+      sendJson(res, 400, { error:"Authentication challenge expired." });
+      return true;
+    }
+    let expectedBody;
+    try {
+      expectedBody = challengeTransactionBody(pending.transaction);
+    } catch (_) {
+      sendJson(res, 400, { error:"Malformed challenge transaction." });
+      return true;
+    }
+    if (signedBody !== expectedBody) {
+      sendJson(res, 400, { error:"Signed transaction does not match the challenge." });
+      return true;
+    }
+    try {
+      StellarSdk.WebAuth.verifyChallengeTxSigners(
+        requestBody.transaction,
+        serverKeypair.publicKey(),
+        TESTNET,
+        [clientAddress],
+        [config.authDomain],
+        config.authDomain
+      );
+    } catch (_) {
+      sendJson(res, 401, { error:"Wallet ownership verification failed." });
+      return true;
+    }
+    sendJson(res, 200, {
+      token:createSep10Jwt(
+        serverKeypair,
+        config.authDomain,
+        clientAddress,
+        readChallenge.memo
+      )
+    });
+    return true;
+  }
   if (pathname === "/api/auth/challenge" && req.method === "POST") {
     const authenticatedAddress = await sessionAddress(req);
     let flowToken = getCookieValue(req, config.sessionCookieName, serverKeypair);

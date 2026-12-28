@@ -188,6 +188,30 @@ async function verifyWallet(url, wallet, challenge, headers = jsonHeaders()) {
   });
 }
 
+async function requestSep10Challenge(url, wallet, extra = "") {
+  return fetch(`${url}/api/auth?account=${wallet.publicKey()}${extra}`);
+}
+
+function signSep10Challenge(wallet, challenge) {
+  const transaction = StellarSdk.TransactionBuilder.fromXDR(challenge.transaction, TESTNET);
+  transaction.sign(wallet);
+  return transaction.toXDR();
+}
+
+async function postSep10Transaction(url, transaction, contentType = "application/json") {
+  const body = contentType === "application/json"
+    ? JSON.stringify({ transaction })
+    : `transaction=${encodeURIComponent(transaction)}`;
+  return fetch(`${url}/api/auth`, {
+    method:"POST",
+    headers:{
+      Origin:"https://external-wallet.example",
+      "Content-Type":contentType
+    },
+    body
+  });
+}
+
 function cookiePair(response, name) {
   const setCookies = response.headers.getSetCookie();
   const value = setCookies.find(cookie => cookie.startsWith(`${name}=`));
@@ -310,6 +334,62 @@ test("session cookies are server-issued and reject forged tokens", async t => {
   const challenge = await requestChallenge(url, wallet.publicKey(), jsonHeaders({ Cookie: forgedCookie }));
   assert.equal(challenge.status, 200);
   assert.notEqual(cookiePair(challenge, COOKIE_NAME), forgedCookie);
+});
+
+test("standard SEP-10 challenge and token endpoint preserves one-time-use", async t => {
+  const { url, store } = await startTestServer(t);
+  const wallet = StellarSdk.Keypair.random();
+
+  const options = await fetch(`${url}/api/auth`, { method:"OPTIONS" });
+  assert.equal(options.status, 204);
+  assert.equal(options.headers.get("access-control-Allow-origin"), "*");
+
+  const challengeResponse = await requestSep10Challenge(url, wallet);
+  assert.equal(challengeResponse.status, 200);
+  assert.equal(challengeResponse.headers.get("access-control-Allow-origin"), "*");
+  const challenge = await challengeResponse.json();
+  assert.equal(challenge.network_passphrase, TESTNET);
+
+  const signed = signSep10Challenge(wallet, challenge);
+  const tokenResponse = await postSep10Transaction(url, signed);
+  assert.equal(tokenResponse.status, 200);
+  const tokenPayload = await tokenResponse.json();
+  assert.equal(typeof tokenPayload.token, "string");
+  const payload = JSON.parse(Buffer.from(tokenPayload.token.split(".")[1], "base64url").toString());
+  assert.equal(payload.iss, "https://grouptrustpot.xyz");
+  assert.equal(payload.sub, wallet.publicKey());
+
+  const replay = await postSep10Transaction(url, signed);
+  assert.equal(replay.status, 400);
+
+  const formChallengeResponse = await requestSep10Challenge(url, wallet);
+  const formChallenge = await formChallengeResponse.json();
+  const formSigned = signSep10Challenge(wallet, formChallenge);
+  const formResponse = await postSep10Transaction(
+    url,
+    formSigned,
+    "application/x-www-form-urlencoded"
+  );
+  assert.equal(formResponse.status, 200);
+
+  const invalidWallet = StellarSdk.Keypair.random();
+  const invalidChallengeResponse = await requestSep10Challenge(url, wallet);
+  const invalidChallenge = await invalidChallengeResponse.json();
+  const invalidSigned = signSep10Challenge(invalidWallet, invalidChallenge);
+  const invalidResponse = await postSep10Transaction(url, invalidSigned);
+  assert.equal(invalidResponse.status, 401);
+
+  const expiredChallengeResponse = await requestSep10Challenge(url, wallet);
+  const expiredChallenge = await expiredChallengeResponse.json();
+  const expiredBody = StellarSdk.TransactionBuilder
+    .fromXDR(expiredChallenge.transaction, TESTNET)
+    .toEnvelope()
+    .v1.tx.toXDR("base64");
+  const expiredKey = `${crypto.createHash("sha256").update(expiredBody).digest("hex")}:${wallet.publicKey()}`;
+  store.authChallenges.get(expiredKey).expiresAt = Date.now() - 1;
+  const expiredSigned = signSep10Challenge(wallet, expiredChallenge);
+  const expiredResponse = await postSep10Transaction(url, expiredSigned);
+  assert.equal(expiredResponse.status, 400);
 });
 
 test("SEP-10 sessions are wallet-bound and require logout before switching", async t => {

@@ -38,6 +38,7 @@ function createStellarToml(env = process.env) {
     'VERSION = "2.7.0"',
     `NETWORK_PASSPHRASE = "${StellarSdk.Networks.TESTNET}"`,
     `SIGNING_KEY = "${serverKeypair.publicKey()}"`,
+    'WEB_AUTH_ENDPOINT = "https://grouptrustpot.xyz/api/auth"',
     ""
   ].join("\n");
 }
