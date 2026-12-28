@@ -1,5 +1,5 @@
 const crypto = require("node:crypto");
-const StellarSdk = require("@stellar/stellar-sdk/axios");
+let StellarSdk;
 
 const activeIndexRuns = new Set();
 const MAX_EVENT_PAGES = 100;
@@ -49,8 +49,10 @@ class SorobanIndexer {
     maxPages = MAX_EVENT_PAGES,
     maxEventsPerRun = MAX_EVENTS_PER_RUN,
     pageLimit = EVENT_PAGE_LIMIT,
-    onEvents = null
+    onEvents = null,
+    stellarSdk = null
   }) {
+    StellarSdk = stellarSdk || require("@stellar/stellar-sdk");
     this.rpcUrl = rpcUrl;
     this.contractId = contractId;
     this.networkId = networkId;

@@ -9,7 +9,7 @@ const { buildVercelOutput, createStellarToml } = require("../build-vercel");
 const { createVercelHandler } = require("../api/[...route]");
 const { createServer } = require("../server");
 
-test("Vercel handler delegates requests to the existing HTTP server", () => {
+test("Vercel handler delegates requests to the existing HTTP server", async () => {
   const server = new EventEmitter();
   let observed;
   server.on("request", (req, res) => { observed = [req, res]; });
@@ -17,7 +17,7 @@ test("Vercel handler delegates requests to the existing HTTP server", () => {
   const request = {};
   const response = {};
 
-  handler(request, response);
+  await handler(request, response);
 
   assert.deepEqual(observed, [request, response]);
 });

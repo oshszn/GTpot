@@ -3,7 +3,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const test = require("node:test");
 const path = require("node:path");
-const StellarSdk = require("@stellar/stellar-sdk/axios");
+const StellarSdk = require("@stellar/stellar-sdk");
 const { createServer, getRuntimeConfig, resolvePublicFile } = require("../server");
 const { SorobanAdapter } = require("../soroban-adapter");
 

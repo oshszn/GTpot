@@ -1,9 +1,15 @@
 const { createServer } = require("../server");
 
-function createVercelHandler(createAppServer = () => createServer({ serverless:true })) {
+function createVercelHandler(createAppServer = async () => {
+  const stellarSdkModule = await import("@stellar/stellar-sdk");
+  return createServer({
+    serverless:true,
+    stellarSdk:stellarSdkModule.default || stellarSdkModule
+  });
+}) {
   let server;
-  return (req, res) => {
-    if (!server) server = createAppServer();
+  return async (req, res) => {
+    if (!server) server = await createAppServer();
     return server.emit("request", req, res);
   };
 }

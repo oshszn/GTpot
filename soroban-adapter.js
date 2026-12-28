@@ -1,6 +1,12 @@
-const StellarSdk = require("@stellar/stellar-sdk/axios");
+let StellarSdk;
+
+function loadSdk(stellarSdk = null) {
+  StellarSdk = stellarSdk || StellarSdk || require("@stellar/stellar-sdk");
+  return StellarSdk;
+}
 
 function memberContributionLedgerKey(contractId, potId, round, member) {
+  loadSdk();
   if (typeof potId !== "string" || !potId ||
       !Number.isInteger(round) || round < 0 ||
       !StellarSdk.StrKey.isValidEd25519PublicKey(member)) {
@@ -62,7 +68,8 @@ const METHODS = {
 };
 
 class SorobanAdapter {
-  constructor(config, rpc = null) {
+  constructor(config, rpc = null, stellarSdk = null) {
+    loadSdk(stellarSdk);
     if (!config.contractId) throw new Error("GTPOT_CONTRACT_ID is not configured.");
     this.config = config;
     this.contract = new StellarSdk.Contract(config.contractId);

@@ -4,7 +4,7 @@ const path = require("path");
 const net = require("node:net");
 const crypto = require("node:crypto");
 require("dotenv").config({ path: path.join(__dirname, ".env.local") });
-const StellarSdk = require("@stellar/stellar-sdk/axios");
+let StellarSdk;
 const store = require("./storage");
 const supabaseStore = require("./storage-supabase");
 const { getContractConfig } = require("./contract-config");
@@ -25,7 +25,7 @@ const mime = {
   ".woff2": "font/woff2",
 };
 
-const TESTNET = StellarSdk.Networks.TESTNET;
+const TESTNET = "Test SDF Network ; September 2015";
 const signingKeyFile = path.join(root, ".gtpot-sep10-dev-key");
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 
@@ -318,6 +318,7 @@ function securityHeaders(production) {
 }
 
 function createServer(options = {}) {
+  StellarSdk = options.stellarSdk || require("@stellar/stellar-sdk");
   const activeStore = options.store || store;
   const env = options.env || process.env;
   const config = options.config || getRuntimeConfig(
@@ -326,7 +327,8 @@ function createServer(options = {}) {
     { serverless:options.serverless === true }
   );
   const serverKeypair = options.serverKeypair || loadServerKeypair(env, config.production);
-  const adapterFactory = options.adapterFactory || (contractConfig => new SorobanAdapter(contractConfig));
+  const adapterFactory = options.adapterFactory ||
+    (contractConfig => new SorobanAdapter(contractConfig, null, StellarSdk));
   const baseSecurityHeaders = securityHeaders(config.production);
   const sessionMaxAge = 86400;
 
@@ -753,7 +755,7 @@ function createServer(options = {}) {
   }
   if (pathname === "/api/contracts/config" && req.method === "GET") {
     try {
-      const contractConfig = getContractConfig(options.env || process.env);
+      const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
       sendJson(res, 200, {
         networkId: contractConfig.networkId,
         rpcUrl: contractConfig.rpcUrl,
@@ -768,11 +770,12 @@ function createServer(options = {}) {
   }
   if (pathname === "/api/indexer/status" && req.method === "GET") {
     try {
-      const contractConfig = getContractConfig(options.env || process.env);
+      const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
       const indexer = new SorobanIndexer({
         rpcUrl: contractConfig.rpcUrl,
         contractId: contractConfig.contractId,
-        store: activeStore
+        store: activeStore,
+        stellarSdk: StellarSdk
       });
       sendJson(res, 200, await indexer.getStatus());
     } catch (error) {
@@ -786,7 +789,7 @@ function createServer(options = {}) {
     const pots = uniquePotRecords(await activeStore.listPots(address));
     let adapter = null;
     try {
-      const contractConfig = getContractConfig(options.env || process.env);
+      const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
       if (contractConfig.contractId) adapter = adapterFactory(contractConfig);
     } catch (_) {
       adapter = null;
@@ -827,7 +830,7 @@ function createServer(options = {}) {
       return true;
     }
     try {
-      const contractConfig = getContractConfig(options.env || process.env);
+      const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
       if (!contractConfig.contractId) {
         sendJson(res, 503, { error:"Pot details are temporarily unavailable." });
         return true;
@@ -863,7 +866,7 @@ function createServer(options = {}) {
     const potId = decodeURIComponent(pathname.split("/").pop());
     const metadata = await activeStore.getPot(potId);
     try {
-      const contractConfig = getContractConfig(options.env || process.env);
+      const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
       if (!contractConfig.contractId) {
         sendJson(res, 200, { pot:metadata, onChain:null, status:"Contract not configured" });
         return true;
@@ -1065,7 +1068,7 @@ function createServer(options = {}) {
       }
     }
     try {
-      const contractConfig = getContractConfig(options.env || process.env);
+      const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
       const adapter = adapterFactory(contractConfig);
       const prepared = await adapter.prepare(body.method, body.args, address);
       const id = crypto.randomUUID();
@@ -1101,7 +1104,7 @@ function createServer(options = {}) {
       return true;
     }
     try {
-      const contractConfig = getContractConfig(options.env || process.env);
+      const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
       const adapter = adapterFactory(contractConfig);
       let signed;
       let storedBody;
@@ -1216,7 +1219,7 @@ function createServer(options = {}) {
     }
     if (stored.hash) {
       try {
-        const contractConfig = getContractConfig(options.env || process.env);
+        const contractConfig = getContractConfig(options.env || process.env, StellarSdk);
         const adapter = adapterFactory(contractConfig);
         const observed = await adapter.getTransaction(stored.hash);
         const chainStatus = String(observed.status || "UNKNOWN").toUpperCase();

@@ -1,21 +1,20 @@
-const StellarSdk = require("@stellar/stellar-sdk/axios");
-
 const NETWORKS = {
   testnet: {
     id: "testnet",
-    passphrase: StellarSdk.Networks.TESTNET,
+    passphrase: "Test SDF Network ; September 2015",
     rpcUrl: process.env.GTPOT_TESTNET_RPC_URL || "https://soroban-testnet.stellar.org",
     sac: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
   },
   mainnet: {
     id: "mainnet",
-    passphrase: StellarSdk.Networks.PUBLIC,
+    passphrase: "Public Global Stellar Network ; September 2015",
     rpcUrl: process.env.GTPOT_MAINNET_RPC_URL || "",
     sac: "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
   }
 };
 
-function getContractConfig(env = process.env) {
+function getContractConfig(env = process.env, stellarSdk = null) {
+  const StellarSdk = stellarSdk || require("@stellar/stellar-sdk");
   const networkId = (env.GTPOT_STELLAR_NETWORK || "testnet").toLowerCase();
   const network = NETWORKS[networkId];
   if (!network) throw new Error(`Unsupported GTPOT_STELLAR_NETWORK: ${networkId}`);
