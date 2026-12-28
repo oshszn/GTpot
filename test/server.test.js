@@ -134,10 +134,11 @@ function createMemoryStore() {
 }
 
 async function startTestServer(t, store = createMemoryStore(), overrides = {}) {
+  const serverKeypair = overrides.serverKeypair || StellarSdk.Keypair.random();
   const server = createServer({
     ...overrides,
     store,
-    serverKeypair: overrides.serverKeypair || StellarSdk.Keypair.random(),
+    serverKeypair,
     config: {
       production: true,
       port: 0,
@@ -157,7 +158,8 @@ async function startTestServer(t, store = createMemoryStore(), overrides = {}) {
   }));
   return {
     store,
-    url: `http://127.0.0.1:${server.address().port}`
+    url: `http://127.0.0.1:${server.address().port}`,
+    serverKeypair
   };
 }
 
@@ -337,7 +339,13 @@ test("session cookies are server-issued and reject forged tokens", async t => {
 });
 
 test("standard SEP-10 challenge and token endpoint preserves one-time-use", async t => {
-  const { url, store } = await startTestServer(t);
+  const { url, store, serverKeypair } = await startTestServer(t, undefined, {
+    accountLoader:async () => {
+      const error = new Error("Account not found.");
+      error.response = { status:404 };
+      throw error;
+    }
+  });
   const wallet = StellarSdk.Keypair.random();
 
   const options = await fetch(`${url}/api/auth`, { method:"OPTIONS" });
@@ -355,9 +363,35 @@ test("standard SEP-10 challenge and token endpoint preserves one-time-use", asyn
   assert.equal(tokenResponse.status, 200);
   const tokenPayload = await tokenResponse.json();
   assert.equal(typeof tokenPayload.token, "string");
-  const payload = JSON.parse(Buffer.from(tokenPayload.token.split(".")[1], "base64url").toString());
+  const [headerSegment, payloadSegment, signatureSegment] = tokenPayload.token.split(".");
+  const header = JSON.parse(Buffer.from(headerSegment, "base64url").toString());
+  const payload = JSON.parse(Buffer.from(payloadSegment, "base64url").toString());
+  assert.equal(header.alg, "EdDSA");
+  assert.equal(header.typ, "JWT");
   assert.equal(payload.iss, "https://grouptrustpot.xyz");
   assert.equal(payload.sub, wallet.publicKey());
+  assert.equal(tokenPayload.token.includes(serverKeypair.secret()), false);
+  const signedPayload = Buffer.from(`${headerSegment}.${payloadSegment}`);
+  const signature = Buffer.from(signatureSegment, "base64url");
+  const publicKeypair = StellarSdk.Keypair.fromPublicKey(serverKeypair.publicKey());
+  assert.equal(publicKeypair.verify(signedPayload, signature), true);
+  assert.equal(
+    StellarSdk.Keypair.random().verify(signedPayload, signature),
+    false
+  );
+
+  const hs256Header = Buffer.from(JSON.stringify({ alg:"HS256", typ:"JWT" })).toString("base64url");
+  const hs256Payload = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const hs256Signature = crypto.createHmac("sha256", serverKeypair.secret())
+    .update(`${hs256Header}.${hs256Payload}`)
+    .digest("base64url");
+  assert.equal(
+    publicKeypair.verify(
+      Buffer.from(`${hs256Header}.${hs256Payload}`),
+      Buffer.from(hs256Signature, "base64url")
+    ),
+    false
+  );
 
   const replay = await postSep10Transaction(url, signed);
   assert.equal(replay.status, 400);
@@ -371,6 +405,17 @@ test("standard SEP-10 challenge and token endpoint preserves one-time-use", asyn
     "application/x-www-form-urlencoded"
   );
   assert.equal(formResponse.status, 200);
+
+  const memoChallengeResponse = await requestSep10Challenge(url, wallet, "&memo=123");
+  const memoChallenge = await memoChallengeResponse.json();
+  const memoSigned = signSep10Challenge(wallet, memoChallenge);
+  const memoResponse = await postSep10Transaction(url, memoSigned);
+  assert.equal(memoResponse.status, 200);
+  const memoToken = await memoResponse.json();
+  const memoPayload = JSON.parse(
+    Buffer.from(memoToken.token.split(".")[1], "base64url").toString()
+  );
+  assert.equal(memoPayload.sub, `${wallet.publicKey()}:123`);
 
   const invalidWallet = StellarSdk.Keypair.random();
   const invalidChallengeResponse = await requestSep10Challenge(url, wallet);
@@ -390,6 +435,36 @@ test("standard SEP-10 challenge and token endpoint preserves one-time-use", asyn
   const expiredSigned = signSep10Challenge(wallet, expiredChallenge);
   const expiredResponse = await postSep10Transaction(url, expiredSigned);
   assert.equal(expiredResponse.status, 400);
+});
+
+test("standard SEP-10 verification applies account signer thresholds", async t => {
+  const wallet = StellarSdk.Keypair.random();
+  const signer = StellarSdk.Keypair.random();
+  const accountLoader = async () => ({
+    signers:[{ key:signer.publicKey(), weight:10 }],
+    thresholds:{ high_threshold:10 }
+  });
+  const { url } = await startTestServer(t, undefined, { accountLoader });
+  const challengeResponse = await requestSep10Challenge(url, wallet);
+  const challenge = await challengeResponse.json();
+  const signed = signSep10Challenge(signer, challenge);
+  const response = await postSep10Transaction(url, signed);
+  assert.equal(response.status, 200);
+
+  const lowThresholdServer = await startTestServer(t, undefined, {
+    accountLoader:async () => ({
+      signers:[{ key:signer.publicKey(), weight:1 }],
+      thresholds:{ high_threshold:10 }
+    })
+  });
+  const lowThresholdChallengeResponse = await requestSep10Challenge(lowThresholdServer.url, wallet);
+  const lowThresholdChallenge = await lowThresholdChallengeResponse.json();
+  const lowThresholdSigned = signSep10Challenge(signer, lowThresholdChallenge);
+  const lowThresholdResponse = await postSep10Transaction(
+    lowThresholdServer.url,
+    lowThresholdSigned
+  );
+  assert.equal(lowThresholdResponse.status, 401);
 });
 
 test("SEP-10 sessions are wallet-bound and require logout before switching", async t => {

@@ -280,7 +280,7 @@ function createSessionToken(serverKeypair) {
 function createSep10Jwt(serverKeypair, authDomain, address, memo) {
   const now = Math.floor(Date.now() / 1000);
   const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const header = encode({ alg:"HS256", typ:"JWT" });
+  const header = encode({ alg:"EdDSA", typ:"JWT" });
   const payload = encode({
     iss:`https://${authDomain}`,
     sub:memo ? `${address}:${memo}` : address,
@@ -288,9 +288,8 @@ function createSep10Jwt(serverKeypair, authDomain, address, memo) {
     exp:now + 86400,
     jti:crypto.randomBytes(16).toString("hex")
   });
-  const signature = crypto.createHmac("sha256", serverKeypair.secret())
-    .update(`${header}.${payload}`)
-    .digest("base64url");
+  const signature = Buffer.from(serverKeypair.sign(Buffer.from(`${header}.${payload}`)))
+    .toString("base64url");
   return `${header}.${payload}.${signature}`;
 }
 
@@ -331,6 +330,9 @@ function createServer(options = {}) {
     (contractConfig => new SorobanAdapter(contractConfig, null, StellarSdk));
   const baseSecurityHeaders = securityHeaders(config.production);
   const sessionMaxAge = 86400;
+  const accountLoader = options.accountLoader ||
+    (address => new StellarSdk.Horizon.Server("https://horizon-testnet.stellar.org")
+      .loadAccount(address));
 
   function sendJson(res, status, value, headers = {}) {
     res.writeHead(status, {
@@ -358,6 +360,36 @@ function createServer(options = {}) {
       throw requestError(503, "Request client identity is unavailable.");
     }
     return crypto.createHmac("sha256", serverKeypair.secret()).update(clientAddress).digest("hex");
+  }
+
+  async function verifySep10Challenge(signedTransaction, clientAddress) {
+    try {
+      const account = await accountLoader(clientAddress);
+      const signerSummary = (account.signers || []).map(signer => ({
+        key:signer.key,
+        weight:signer.weight
+      }));
+      StellarSdk.WebAuth.verifyChallengeTxThreshold(
+        signedTransaction,
+        serverKeypair.publicKey(),
+        TESTNET,
+        account.thresholds.high_threshold,
+        signerSummary,
+        [config.authDomain],
+        config.authDomain
+      );
+    } catch (error) {
+      const notFound = error.response?.status === 404 || error.status === 404;
+      if (!notFound) throw error;
+      StellarSdk.WebAuth.verifyChallengeTxSigners(
+        signedTransaction,
+        serverKeypair.publicKey(),
+        TESTNET,
+        [clientAddress],
+        [config.authDomain],
+        config.authDomain
+      );
+    }
   }
 
   function readTextBody(req) {
@@ -546,14 +578,7 @@ function createServer(options = {}) {
       return true;
     }
     try {
-      StellarSdk.WebAuth.verifyChallengeTxSigners(
-        requestBody.transaction,
-        serverKeypair.publicKey(),
-        TESTNET,
-        [clientAddress],
-        [config.authDomain],
-        config.authDomain
-      );
+      await verifySep10Challenge(requestBody.transaction, clientAddress);
     } catch (_) {
       sendJson(res, 401, { error:"Wallet ownership verification failed." });
       return true;
