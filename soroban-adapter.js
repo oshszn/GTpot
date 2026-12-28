@@ -1,4 +1,4 @@
-const StellarSdk = require("@stellar/stellar-sdk");
+const StellarSdk = require("@stellar/stellar-sdk/axios");
 
 function memberContributionLedgerKey(contractId, potId, round, member) {
   if (typeof potId !== "string" || !potId ||

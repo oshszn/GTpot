@@ -4,7 +4,7 @@ const path = require("path");
 const net = require("node:net");
 const crypto = require("node:crypto");
 require("dotenv").config({ path: path.join(__dirname, ".env.local") });
-const StellarSdk = require("@stellar/stellar-sdk");
+const StellarSdk = require("@stellar/stellar-sdk/axios");
 const store = require("./storage");
 const supabaseStore = require("./storage-supabase");
 const { getContractConfig } = require("./contract-config");
