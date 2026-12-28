@@ -135,8 +135,14 @@ function createMemoryStore() {
 
 async function startTestServer(t, store = createMemoryStore(), overrides = {}) {
   const serverKeypair = overrides.serverKeypair || StellarSdk.Keypair.random();
+  const accountLoader = overrides.accountLoader || (async () => {
+    const error = new Error("Account not found.");
+    error.response = { status: 404 };
+    throw error;
+  });
   const server = createServer({
     ...overrides,
+    accountLoader,
     store,
     serverKeypair,
     config: {
@@ -465,6 +471,35 @@ test("standard SEP-10 verification applies account signer thresholds", async t =
     lowThresholdSigned
   );
   assert.equal(lowThresholdResponse.status, 401);
+});
+
+test("application sessions enforce account signer thresholds", async t => {
+  for (const weight of [10, 1]) {
+    const wallet = StellarSdk.Keypair.random();
+    const signer = StellarSdk.Keypair.random();
+    const { url } = await startTestServer(t, undefined, {
+      accountLoader:async () => ({
+        signers:[{ key:signer.publicKey(), weight }],
+        thresholds:{ high_threshold:10 }
+      })
+    });
+    const challengeResponse = await requestChallenge(url, wallet.publicKey());
+    const challenge = await challengeResponse.json();
+    const transaction = StellarSdk.TransactionBuilder
+      .fromXDR(challenge.transaction, TESTNET);
+    transaction.sign(signer);
+    const response = await fetch(`${url}/api/auth/verify`, {
+      method:"POST",
+      headers:jsonHeaders({
+        Cookie:cookiePair(challengeResponse, COOKIE_NAME)
+      }),
+      body:JSON.stringify({
+        address:wallet.publicKey(),
+        signedTransaction:transaction.toXDR()
+      })
+    });
+    assert.equal(response.status, weight === 10 ? 200 : 401);
+  }
 });
 
 test("SEP-10 sessions are wallet-bound and require logout before switching", async t => {

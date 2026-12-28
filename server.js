@@ -668,14 +668,7 @@ function createServer(options = {}) {
       return true;
     }
     try {
-      StellarSdk.WebAuth.verifyChallengeTxSigners(
-        body.signedTransaction,
-        serverKeypair.publicKey(),
-        TESTNET,
-        [body.address],
-        [config.authDomain],
-        config.authDomain
-      );
+      await verifySep10Challenge(body.signedTransaction, body.address);
     } catch (_) {
       sendJson(res, 401, { error: "Wallet ownership verification failed" });
       return true;
