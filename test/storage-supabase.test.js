@@ -7,6 +7,11 @@ const {
   mapPotRow,
   mapTransactionRow,
   mapIndexedEventRow,
+  getIndexerWorkerLeaseFrom,
+  acquireIndexerWorkerLeaseFrom,
+  renewIndexerWorkerLeaseFrom,
+  releaseIndexerWorkerLeaseFrom,
+  saveIndexerCheckpointFrom,
   listTransactionsFrom,
   createAuthChallengeRepository
 } = require("../storage-supabase");
@@ -137,6 +142,185 @@ test("indexed event rows expose only the transaction lookup fields", () => {
     ledger:6441000,
     txHash:"a".repeat(64)
   });
+});
+
+test("Supabase checkpoint upserts only refresh updated_at after a completed scan", async () => {
+  const writes = [];
+  const client = {
+    from(table) {
+      assert.equal(table, "gtpot_indexer_checkpoints");
+      const query = {
+        upsert(row) {
+          writes.push(row);
+          this.row = row;
+          return this;
+        },
+        select() { return this; },
+        async single() { return { data:this.row, error:null }; }
+      };
+      return query;
+    }
+  };
+  const checkpoint = {
+    networkId:"testnet",
+    contractId:"C".repeat(56),
+    ledger:100,
+    cursor:"gtpot-indexer-v2:pending"
+  };
+
+  await saveIndexerCheckpointFrom(client, checkpoint);
+  assert.equal(Object.prototype.hasOwnProperty.call(writes[0], "updated_at"), false);
+
+  const completedAt = "2026-12-28T12:00:00.000Z";
+  await saveIndexerCheckpointFrom(client, { ...checkpoint, updated_at:completedAt });
+  assert.equal(writes[1].updated_at, completedAt);
+});
+
+class SupabaseIndexerLeaseQuery {
+  constructor(rows) {
+    this.rows = rows;
+    this.filters = [];
+    this.operation = "select";
+  }
+
+  select(columns) {
+    this.columns = columns.split(",");
+    return this;
+  }
+
+  insert(row) {
+    this.operation = "insert";
+    this.row = row;
+    return this;
+  }
+
+  update(row) {
+    this.operation = "update";
+    this.row = row;
+    return this;
+  }
+
+  eq(column, value) {
+    this.filters.push(row => row[column] === value);
+    return this;
+  }
+
+  is(column, value) {
+    this.filters.push(row => row[column] === value);
+    return this;
+  }
+
+  maybeSingle() {
+    return Promise.resolve(this.execute());
+  }
+
+  execute() {
+    const key = row => `${row.network_id}:${row.contract_id}`;
+    if (this.operation === "insert") {
+      const rowKey = key(this.row);
+      if (this.rows.has(rowKey)) {
+        return { data:null, error:{ code:"23505", message:"duplicate key" } };
+      }
+      this.rows.set(rowKey, this.row);
+      return { data:this.project(this.row), error:null };
+    }
+
+    const row = [...this.rows.values()].find(candidate =>
+      this.filters.every(matches => matches(candidate)));
+    if (!row) return { data:null, error:null };
+    if (this.operation === "update") {
+      Object.assign(row, this.row);
+    }
+    return { data:this.project(row), error:null };
+  }
+
+  project(row) {
+    if (!this.columns) return row;
+    return Object.fromEntries(this.columns.map(column => [column, row[column]]));
+  }
+}
+
+function createIndexerLeaseClient() {
+  const rows = new Map();
+  return {
+    rows,
+    from(table) {
+      assert.equal(table, "gtpot_indexer_checkpoints");
+      return new SupabaseIndexerLeaseQuery(rows);
+    }
+  };
+}
+
+test("Supabase worker lease admits one owner, expires safely, and leaves the checkpoint row separate", async () => {
+  const client = createIndexerLeaseClient();
+  const checkpointKey = `testnet:${"C".repeat(56)}`;
+  client.rows.set(checkpointKey, {
+    network_id:"testnet",
+    contract_id:"C".repeat(56),
+    ledger:123,
+    cursor:"gtpot-indexer-v2:checkpoint",
+    updated_at:"2026-12-24T00:00:00.000Z"
+  });
+  const acquire = ownerId => acquireIndexerWorkerLeaseFrom(
+    client,
+    "testnet",
+    "C".repeat(56),
+    ownerId,
+    { leaseMs:1000, now:100 }
+  );
+  const owners = await Promise.all([acquire("worker-a"), acquire("worker-b")]);
+  const owner = owners.find(Boolean);
+  assert.ok(owner);
+  assert.equal(owners.filter(Boolean).length, 1);
+  assert.equal((await getIndexerWorkerLeaseFrom(client, "testnet", "C".repeat(56), 101)).status, "running");
+
+  const renewed = await renewIndexerWorkerLeaseFrom(
+    client,
+    "testnet",
+    "C".repeat(56),
+    owner.ownerId,
+    owner.cursor,
+    { state:"idle", lastCycleStatus:"Indexed" },
+    { leaseMs:1000, now:200 }
+  );
+  assert.equal(renewed.lastCycleStatus, "Indexed");
+  assert.equal(renewed.expiresAt, 1200);
+  assert.equal((await getIndexerWorkerLeaseFrom(client, "testnet", "C".repeat(56), 1201)).status, "stale");
+  assert.equal(client.rows.get(checkpointKey).ledger, 123);
+  assert.equal(client.rows.get(checkpointKey).updated_at, "2026-12-24T00:00:00.000Z");
+  assert.equal(
+    await releaseIndexerWorkerLeaseFrom(
+      client,
+      "testnet",
+      "C".repeat(56),
+      owner.ownerId,
+      owner.cursor,
+      { now:1202 }
+    ),
+    false
+  );
+
+  const replacement = await acquireIndexerWorkerLeaseFrom(
+    client,
+    "testnet",
+    "C".repeat(56),
+    "worker-c",
+    { leaseMs:1000, now:1201 }
+  );
+  assert.equal(replacement.ownerId, "worker-c");
+  assert.equal(
+    await releaseIndexerWorkerLeaseFrom(
+      client,
+      "testnet",
+      "C".repeat(56),
+      replacement.ownerId,
+      replacement.cursor,
+      { now:1300 }
+    ),
+    true
+  );
+  const released = await getIndexerWorkerLeaseFrom(client, "testnet", "C".repeat(56), 1301);
+  assert.equal(released.status, "stopped");
 });
 
 class SupabaseChallengeQuery {

@@ -309,6 +309,30 @@ async function getIndexerCheckpoint(networkId, contractId) {
   return readData().indexerCheckpoints[`${networkId}:${contractId}`] || null;
 }
 
+async function getIndexerWorkerLease(networkId, contractId, now) {
+  if (!supabaseStore.isConfigured) return null;
+  return supabaseStore.getIndexerWorkerLease(networkId, contractId, now);
+}
+
+async function acquireIndexerWorkerLease(networkId, contractId, ownerId, options) {
+  if (!supabaseStore.isConfigured) {
+    throw new Error("Shared Supabase storage is required for indexer worker leases.");
+  }
+  return supabaseStore.acquireIndexerWorkerLease(networkId, contractId, ownerId, options);
+}
+
+async function renewIndexerWorkerLease(networkId, contractId, ownerId, cursor, update, options) {
+  if (!supabaseStore.isConfigured) {
+    throw new Error("Shared Supabase storage is required for indexer worker leases.");
+  }
+  return supabaseStore.renewIndexerWorkerLease(networkId, contractId, ownerId, cursor, update, options);
+}
+
+async function releaseIndexerWorkerLease(networkId, contractId, ownerId, cursor, options) {
+  if (!supabaseStore.isConfigured) return false;
+  return supabaseStore.releaseIndexerWorkerLease(networkId, contractId, ownerId, cursor, options);
+}
+
 async function saveIndexerCheckpoint(checkpoint) {
   if (supabaseStore.isConfigured) return supabaseStore.saveIndexerCheckpoint(checkpoint);
   const data = readData();
@@ -401,6 +425,7 @@ async function markNotificationRead(address, id) {
 }
 
 module.exports = {
+  isSupabaseConfigured:supabaseStore.isConfigured,
   readData,
   getProfile,
   getOrCreateProfile,
@@ -421,6 +446,10 @@ module.exports = {
   listPotTransactions,
   recordNotification,
   getIndexerCheckpoint,
+  getIndexerWorkerLease,
+  acquireIndexerWorkerLease,
+  renewIndexerWorkerLease,
+  releaseIndexerWorkerLease,
   saveIndexerCheckpoint,
   recordIndexedEvent,
   listIndexedEventsByHashes,

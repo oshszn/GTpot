@@ -65,6 +65,10 @@ Production startup requires:
 
 Set secrets through the hosting provider's secret manager, never in source control. Configure HTTPS at the hosting edge. Production uses a `Secure`, `HttpOnly`, `SameSite=Lax`, `__Host-` session cookie. Do not copy the development signing key into production.
 
+## Indexer worker operations
+
+The Soroban indexer and notification processor run as a separate persistent process via `npm run worker`; deploying the Vercel API does not start that process. See [docs/indexer-worker.md](./docs/indexer-worker.md) for the required host, lease, restart, and health-reporting setup.
+
 ## Checks
 
 ```powershell

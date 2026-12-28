@@ -792,6 +792,7 @@ function createServer(options = {}) {
       const indexer = new SorobanIndexer({
         rpcUrl: contractConfig.rpcUrl,
         contractId: contractConfig.contractId,
+        networkId:contractConfig.networkId,
         store: activeStore,
         stellarSdk: StellarSdk
       });

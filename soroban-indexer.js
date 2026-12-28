@@ -309,7 +309,8 @@ class SorobanIndexer {
         networkId:this.networkId,
         contractId:this.contractId,
         ledger:completedLedger,
-        cursor:COMPLETED_CURSOR
+        cursor:COMPLETED_CURSOR,
+        updated_at:new Date().toISOString()
       });
       return { status:"Indexed", processed, checkpoint:completedLedger, continuation:null };
     }
@@ -447,10 +448,35 @@ class SorobanIndexer {
     const rawCursor = checkpoint?.cursor || null;
     const pending = this.parsePendingCursor(rawCursor);
     const invalidCursor = Boolean(rawCursor && !pending && rawCursor !== COMPLETED_CURSOR);
+    const hasCompletedCheckpoint = Number(checkpoint?.ledger || 0) > 0 ||
+      rawCursor === COMPLETED_CURSOR;
+    const lease = typeof this.store.getIndexerWorkerLease === "function"
+      ? await this.store.getIndexerWorkerLease(this.networkId, this.contractId)
+      : null;
+    const worker = lease ? {
+      status:lease.status,
+      state:lease.state || null,
+      heartbeatAt:lease.heartbeatAt ? new Date(lease.heartbeatAt).toISOString() : null,
+      expiresAt:lease.expiresAt ? new Date(lease.expiresAt).toISOString() : null,
+      lastCycleAt:lease.lastCycleAt || null,
+      lastCycleStatus:lease.lastCycleStatus || null,
+      consecutiveFailures:Number(lease.consecutiveFailures || 0),
+      hasError:Boolean(lease.lastError)
+    } : {
+      status:"not_observed",
+      state:null,
+      heartbeatAt:null,
+      expiresAt:null,
+      lastCycleAt:null,
+      lastCycleStatus:null,
+      consecutiveFailures:0,
+      hasError:false
+    };
     return {
       status:this.running ? "Running" : invalidCursor ? "Invalid continuation" :
         pending ? "Continuation pending" : "Checkpointed",
-      running:this.running,
+      running:this.running || worker.status === "running" ? true : lease ? false : null,
+      worker,
       checkpoint:pending
         ? Number(pending.endLedgerExclusive - 1 || pending.endLedger)
         : Number(checkpoint?.ledger || 0),
@@ -464,8 +490,9 @@ class SorobanIndexer {
         seenCursorCount:Array.isArray(pending.seenCursors) ? pending.seenCursors.length : 0
       } : null,
       invalidContinuation:invalidCursor,
-      lastSuccessfulAt:checkpoint?.last_successful_at || checkpoint?.updated_at || null,
-      lastRunAt:this.lastRunAt,
+      lastSuccessfulAt:checkpoint?.last_successful_at ||
+        (hasCompletedCheckpoint ? checkpoint?.updated_at || null : null),
+      lastRunAt:this.lastRunAt || worker.lastCycleAt,
       lastResult:this.lastResult,
       currentError:this.lastError
     };

@@ -4,7 +4,17 @@ const test = require("node:test");
 const StellarSdk = require("@stellar/stellar-sdk");
 const { SorobanIndexer } = require("../soroban-indexer");
 const { NotificationService } = require("../notifications");
-const { createBoundedCycle } = require("../worker");
+const {
+  createBoundedCycle,
+  createWorkerRuntime,
+  getFailureBackoffMs,
+  CATCH_UP_INTERVAL_MS
+} = require("../worker");
+const {
+  createIndexerWorkerLease,
+  createLeaseGuardedIndexerStore,
+  acquireOrWaitForIndexerWorkerLease
+} = require("../indexer-worker-lease");
 
 const TEST_CONTRACT = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 1));
 const SECOND_TEST_CONTRACT = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 2));
@@ -469,6 +479,227 @@ test("worker cycles serialize overlapping schedules and stop on unavailable ledg
   assert.equal(calls, 1);
 });
 
+test("indexer API status reports worker liveness separately from API availability", async () => {
+  const store = createStore();
+  const noWorker = new SorobanIndexer({
+    rpcUrl:"mock://rpc",
+    contractId:TEST_CONTRACT,
+    store,
+    rpc:{},
+    retries:1
+  });
+  const unavailable = await noWorker.getStatus();
+  assert.equal(unavailable.worker.status, "not_observed");
+  assert.equal(unavailable.running, null);
+
+  store.getIndexerWorkerLease = async () => ({
+    status:"running",
+    state:"idle",
+    heartbeatAt:Date.parse("2026-12-28T12:00:00.000Z"),
+    expiresAt:Date.parse("2026-12-28T12:01:00.000Z"),
+    lastCycleStatus:"Indexed",
+    consecutiveFailures:0
+  });
+  const active = await noWorker.getStatus();
+  assert.equal(active.worker.status, "running");
+  assert.equal(active.running, true);
+});
+
+test("worker lease manager permits one owner and fences checkpoint writes after lease loss", async () => {
+  let ownedBy = null;
+  let expiresAt = 0;
+  let cursor = null;
+  const now = () => 100;
+  const store = {
+    async acquireIndexerWorkerLease(_network, _contract, ownerId, { leaseMs, now:leaseNow }) {
+      if (ownedBy && expiresAt > leaseNow) return null;
+      ownedBy = ownerId;
+      expiresAt = leaseNow + leaseMs;
+      cursor = `${ownerId}:${expiresAt}`;
+      return { ownerId, cursor };
+    },
+    async renewIndexerWorkerLease(_network, _contract, ownerId, expected, _update, { leaseMs, now:leaseNow }) {
+      if (ownedBy !== ownerId || cursor !== expected || expiresAt <= leaseNow) return null;
+      expiresAt = leaseNow + leaseMs;
+      cursor = `${ownerId}:${expiresAt}`;
+      return { ownerId, cursor };
+    },
+    async getIndexerWorkerLease() {
+      return ownedBy ? { ownerId:ownedBy, status:expiresAt > now() ? "running" : "stale" } : null;
+    },
+    async releaseIndexerWorkerLease(_network, _contract, ownerId, expected) {
+      if (ownedBy !== ownerId || cursor !== expected) return false;
+      ownedBy = null;
+      return true;
+    }
+  };
+  const first = createIndexerWorkerLease(store, {
+    networkId:"testnet",
+    contractId:TEST_CONTRACT,
+    ownerId:"worker-a",
+    now
+  });
+  const second = createIndexerWorkerLease(store, {
+    networkId:"testnet",
+    contractId:TEST_CONTRACT,
+    ownerId:"worker-b",
+    now
+  });
+  assert.deepEqual(await Promise.all([first.acquire(), second.acquire()]), [true, false]);
+  assert.equal(await first.assertOwned(), true);
+  assert.equal(await first.release(), true);
+  assert.equal(await second.acquire(), true);
+  let checkpointWrites = 0;
+  const guardedStore = createLeaseGuardedIndexerStore({
+    async getIndexerCheckpoint() { return null; },
+    async listIndexerWalletAddresses() { return []; },
+    async saveIndexerCheckpoint() { checkpointWrites++; }
+  }, first);
+  await assert.rejects(() => guardedStore.saveIndexerCheckpoint({}), /lease (?:is not owned|was lost)/i);
+  assert.equal(checkpointWrites, 0);
+});
+
+test("restarted worker waits for the previous lease to expire before resuming", async () => {
+  let ownedBy = null;
+  let expiresAt = 0;
+  let currentTime = 100;
+  const store = {
+    async acquireIndexerWorkerLease(_network, _contract, ownerId, { leaseMs, now }) {
+      if (ownedBy && expiresAt > now) return null;
+      ownedBy = ownerId;
+      expiresAt = now + leaseMs;
+      return { ownerId, cursor:`${ownerId}:${expiresAt}` };
+    },
+    async renewIndexerWorkerLease() { return null; },
+    async getIndexerWorkerLease() {
+      return ownedBy ? {
+        ownerId:ownedBy,
+        expiresAt,
+        status:expiresAt > currentTime ? "running" : "stale"
+      } : null;
+    },
+    async releaseIndexerWorkerLease() { return false; }
+  };
+  const previous = createIndexerWorkerLease(store, {
+    networkId:"testnet",
+    contractId:TEST_CONTRACT,
+    ownerId:"previous",
+    leaseMs:1000,
+    now:() => currentTime
+  });
+  const restarted = createIndexerWorkerLease(store, {
+    networkId:"testnet",
+    contractId:TEST_CONTRACT,
+    ownerId:"restarted",
+    leaseMs:1000,
+    now:() => currentTime
+  });
+  assert.equal(await previous.acquire(), true);
+  const previousExpiresAt = expiresAt;
+  let waitCount = 0;
+
+  await acquireOrWaitForIndexerWorkerLease(
+    restarted,
+    store,
+    "testnet",
+    TEST_CONTRACT,
+    {
+      now:() => currentTime,
+      sleep:async delay => { currentTime += delay; },
+      onWait() { waitCount++; }
+    }
+  );
+  assert.ok(waitCount > 0);
+  assert.ok(currentTime >= previousExpiresAt);
+  assert.equal(ownedBy, "restarted");
+});
+
+test("worker retry backoff is exponential and capped", async () => {
+  assert.equal(getFailureBackoffMs(1), 15000);
+  assert.equal(getFailureBackoffMs(2), 30000);
+  assert.equal(getFailureBackoffMs(20), 300000);
+});
+
+test("worker schedules catch-up quickly and graceful shutdown waits for its active batch", async () => {
+  const events = [];
+  const timeouts = new Map();
+  const intervals = new Map();
+  let nextTimerId = 0;
+  const timers = {
+    setTimeout(callback, delay) {
+      const id = ++nextTimerId;
+      timeouts.set(id, { callback, delay });
+      return id;
+    },
+    clearTimeout(id) { timeouts.delete(id); },
+    setInterval(callback, delay) {
+      const id = ++nextTimerId;
+      intervals.set(id, { callback, delay });
+      return id;
+    },
+    clearInterval(id) { intervals.delete(id); }
+  };
+  let finishCycle;
+  const cycleGate = new Promise(resolve => { finishCycle=resolve; });
+  const runtime = createWorkerRuntime({
+    async processBoundedCycle() {
+      events.push("cycle-start");
+      await cycleGate;
+      events.push("cycle-finish");
+      return { status:"Indexed", batches:1 };
+    },
+    notifications:null,
+    lease:{
+      async heartbeat(update) { events.push(`heartbeat:${update.state}`); },
+      async release() { events.push("release"); }
+    },
+    timers,
+    now:() => "2026-12-28T12:00:00.000Z",
+    logger:{ info() {}, error() {} }
+  });
+
+  const starting = runtime.start();
+  await new Promise(resolve => setImmediate(resolve));
+  const stopping = runtime.stop();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.includes("release"), false);
+  finishCycle();
+  await Promise.all([starting, stopping]);
+  assert.ok(events.indexOf("cycle-finish") < events.indexOf("release"));
+  assert.equal(timeouts.size, 0);
+  assert.equal(intervals.size, 0);
+});
+
+test("worker schedules another bounded cycle promptly while catching up", async () => {
+  const timeouts = new Map();
+  let nextTimerId = 0;
+  const runtime = createWorkerRuntime({
+    async processBoundedCycle() {
+      return { status:"Batch limit reached", batches:20 };
+    },
+    notifications:null,
+    lease:{
+      async heartbeat() {},
+      async release() {}
+    },
+    timers:{
+      setTimeout(callback, delay) {
+        const id = ++nextTimerId;
+        timeouts.set(id, { callback, delay });
+        return id;
+      },
+      clearTimeout(id) { timeouts.delete(id); },
+      setInterval() { return ++nextTimerId; },
+      clearInterval() {}
+    },
+    logger:{ info() {}, error() {} }
+  });
+  await runtime.start();
+  assert.ok([...timeouts.values()].some(timer => timer.delay === CATCH_UP_INTERVAL_MS));
+  await runtime.stop();
+  assert.equal(timeouts.size, 0);
+});
+
 test("invalid checkpoint cursor safely reprocesses the last completed ledger", async () => {
   const store = createStore();
   await store.saveIndexerCheckpoint({
@@ -531,7 +762,56 @@ test("empty event pages complete and checkpoint safely", async () => {
   const indexer = new SorobanIndexer({ rpcUrl:"mock://rpc", contractId:TEST_CONTRACT, store, rpc, retries:1 });
   const result = await indexer.runOnce();
   assert.equal(result.status, "Indexed");
-  assert.equal(store.checkpoints.get(`testnet:${TEST_CONTRACT}`).ledger, 30);
+  const checkpoint = store.checkpoints.get(`testnet:${TEST_CONTRACT}`);
+  assert.equal(checkpoint.ledger, 30);
+  assert.ok(Number.isFinite(Date.parse(checkpoint.updated_at)));
+});
+
+test("incomplete event scans do not advance the last successful checkpoint time", async () => {
+  const store = createStore();
+  const rpc = {
+    async getLatestLedger() { return { sequence:100 }; },
+    async getEvents() { return { events:[{ id:"event-1", ledger:100 }], cursor:"next-page" }; }
+  };
+  const indexer = new SorobanIndexer({
+    rpcUrl:"mock://rpc",
+    contractId:TEST_CONTRACT,
+    store,
+    rpc,
+    retries:1,
+    pageLimit:1,
+    maxPages:1
+  });
+
+  const result = await indexer.runOnce();
+  assert.equal(result.status, "Batch limit reached");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      store.checkpoints.get(`testnet:${TEST_CONTRACT}`),
+      "updated_at"
+    ),
+    false
+  );
+});
+
+test("initial incomplete checkpoint does not report the database row default as a success time", async () => {
+  const store = createStore();
+  await store.saveIndexerCheckpoint({
+    networkId:"testnet",
+    contractId:TEST_CONTRACT,
+    ledger:0,
+    cursor:'gtpot-indexer-v2:{"startLedger":1,"endLedgerExclusive":101,"groupIndex":0,"walletSetHash":"empty"}',
+    updated_at:"2026-12-28T12:00:00.000Z"
+  });
+  const indexer = new SorobanIndexer({
+    rpcUrl:"mock://rpc",
+    contractId:TEST_CONTRACT,
+    store,
+    rpc:{},
+    retries:1
+  });
+
+  assert.equal((await indexer.getStatus()).lastSuccessfulAt, null);
 });
 
 test("notification worker deduplicates processing and retries failures", async () => {

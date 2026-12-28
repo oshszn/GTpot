@@ -280,6 +280,8 @@ test("indexer status endpoint is bounded and reports checkpoint fields", async t
   assert.equal(response.status, 200);
   const payload = await response.json();
   assert.equal(typeof payload.status, "string");
+  assert.equal(payload.worker.status, "not_observed");
+  assert.equal(payload.running, null);
   assert.equal(typeof payload.checkpoint, "number");
   assert.ok(Object.prototype.hasOwnProperty.call(payload, "continuation"));
   assert.ok(Object.prototype.hasOwnProperty.call(payload, "lastSuccessfulAt"));
